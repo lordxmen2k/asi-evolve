@@ -41,3 +41,6 @@ tracked=no
 # GitHub Actions workflow - tracked locally but not pushed via PAT scope
 # Re-enable push with a token that has 'workflow' scope when ready
 .github/workflows/*.yml
+
+# Vendored experiments tree - mutated by runs, don't track
+src/asi_evolve/_vendor/ASI_Evolve/experiments/

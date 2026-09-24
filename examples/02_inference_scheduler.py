@@ -81,8 +81,6 @@ Watch progress in the file ./runs/inference-scheduler-*/logs/evolve.log.
 from __future__ import annotations
 
 import os
-import shutil
-import stat
 from pathlib import Path
 
 from asi_evolve.runner import Runner, RunOptions
@@ -148,11 +146,18 @@ if __name__ == "__main__":
 '''
 
 EVALUATOR = '''\
-"""Evaluator for the inference-scheduler evolution."""
+"""Evaluator for the inference-scheduler evolution.
+
+Matches the upstream eval contract (see ASI-Evolve experiments/circle_packing_demo/
+evaluator.py): the framework calls `python3 evaluator.py <code_file> <output_json>`
+from a per-step cwd. The evaluator imports the candidate's `schedule(queue, gpu)`
+function, runs it through a deterministic synthetic trace, and writes JSON.
+"""
 
 import json
 import sys
 import time
+import random
 import importlib.util
 from pathlib import Path
 
@@ -161,15 +166,22 @@ TARGET_P99_MS = 200
 
 
 def load_candidate(code_path: str):
-    spec = importlib.util.spec_from_file_location("candidate", code_path)
+    """Load the candidate module from a file with no .py extension.
+
+    The framework writes candidate code to `steps/step_N/code` (no extension),
+    so `importlib.util.spec_from_file_location` returns a NoneType loader for
+    such paths. We use SourceFileLoader explicitly.
+    """
+    from importlib.machinery import SourceFileLoader
+    loader = SourceFileLoader("candidate", code_path)
+    spec = importlib.util.spec_from_loader("candidate", loader)
     mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    loader.exec_module(mod)
     return mod
 
 
 def synth_trace(n_requests: int = 200, n_steps: int = 12):
     """Generate a deterministic synthetic trace."""
-    import random
     rng = random.Random(0)
     arrivals = list(range(0, n_steps * 50, 50))[:n_steps]
     queue = []
@@ -205,7 +217,7 @@ def evaluate(code_path: str) -> dict:
     sim_seconds_per_step = 1.0  # each step ~= 1 second of real serving
 
     for _ in range(n_steps):
-        n_sched, lat = run_one_step(candidate.schedule, queue, gpu_mem)
+        n_sched, lat = run_one_step(candidate, queue, gpu_mem)
         latencies.append(lat)
         n_scheduled_total += n_sched
 
@@ -214,11 +226,13 @@ def evaluate(code_path: str) -> dict:
 
     # Composite score: throughput subject to P99 budget
     if p99_latency_ms > TARGET_P99_MS:
-        score = 0.0  # P99 over budget — invalidate this candidate
+        score = 0.0  # P99 over budget - invalidate this candidate
     else:
         score = throughput / TARGET_THROUGHPUT
 
     return {
+        "success": True,
+        "eval_score": score,
         "score": score,
         "throughput": throughput,
         "p99_latency_ms": p99_latency_ms,
@@ -227,15 +241,17 @@ def evaluate(code_path: str) -> dict:
 
 
 if __name__ == "__main__":
+    """Upstream contract: `python3 evaluator.py <code_file> <output_json>`."""
+    if len(sys.argv) < 3:
+        print("Usage: python evaluator.py <code_file> <output_json>", file=sys.stderr)
+        sys.exit(1)
     code_path = sys.argv[1]
+    output_file = sys.argv[2]
     result = evaluate(code_path)
-    out_path = sys.argv[2] if len(sys.argv) > 2 else None
-    if out_path:
-        Path(out_path).write_text(json.dumps(result))
-    print(json.dumps(result, indent=2))
+    Path(output_file).write_text(json.dumps(result, indent=2))
 '''
 
-COGNITION = '''\
+COGNITION = """\
 # Domain heuristics for LLM serving schedulers
 
 These are the design rules an experienced serving engineer would have in
@@ -259,15 +275,41 @@ rounds to inform its proposals.
 5. **Preemption is cheap if you do it right.** Migrating an in-flight
    request's KV-cache to disk instead of recomputing saves 50-80% of
    preemption cost. Don't recompute.
-'''
+"""
 
-EVAL_SH = '''\
-#!/usr/bin/env bash
+EVAL_SH = '''#!/usr/bin/env bash
 # Run the candidate scheduler and emit results.json.
+# Matches the upstream eval contract (see ASI-Evolve experiments/circle_packing_demo/eval.sh).
+# The framework invokes `bash eval.sh` (no args) from a per-step cwd; we
+# derive the code path from $PWD and the evaluator path from there.
 set -e
-CODE_FILE="$1"
-RESULT_FILE="${2:-results.json}"
-python3 "${CODE_FILE%/code}/../evaluator.py" "$CODE_FILE" > "$RESULT_FILE"
+set -o pipefail
+
+STEP_DIR="$(pwd)"
+# The step cwd is `steps/step_N`. The experiment dir is its grandparent.
+EXPERIMENT_DIR="$(dirname "$(dirname "$STEP_DIR")")"
+SRC_CODE_FILE="${STEP_DIR}/code"
+RESULT_JSON="${STEP_DIR}/results.json"
+EVALUATOR_PY="${EXPERIMENT_DIR}/evaluator.py"
+
+if [ ! -f "$SRC_CODE_FILE" ]; then
+    echo "ERROR: Source code file not found: ${SRC_CODE_FILE}" >&2
+    exit 1
+fi
+if [ ! -f "$EVALUATOR_PY" ]; then
+    echo "ERROR: Evaluator script not found: ${EVALUATOR_PY}" >&2
+    exit 1
+fi
+
+python3 "$EVALUATOR_PY" "$SRC_CODE_FILE" "$RESULT_JSON"
+
+# Print the score so the framework's log has it. The framework reads
+# results.json for the eval_score field; stdout is just for humans.
+if [ -f "$RESULT_JSON" ]; then
+    SCORE=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1])).get('eval_score', 0.0))" "$RESULT_JSON")
+    echo "  eval_score: $SCORE"
+fi
+exit 0
 '''
 
 

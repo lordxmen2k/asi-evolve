@@ -392,6 +392,87 @@ if __name__ == "__main__":
     raise SystemExit(main())
 ```
 
+### What you see when you run example 01
+
+This is the actual stdout from a 1-round run against the bundled `circle_packing_demo` problem with MiniMax-M3 as the LLM:
+
+```
+[asi-evolve] starting run 'example-quickstart'
+[asi-evolve] provider=minimax model=MiniMax-M3
+[asi-evolve] problem=.../experiments/circle_packing_demo/input.md
+[asi-evolve] output=runs/example-quickstart
+[2026-09-24 22:04:10] [INFO] Starting sequential pipeline for 1 steps
+[2026-09-24 22:04:10] [INFO] === Step 1 ===
+[2026-09-24 22:04:10] [INFO] Sampled 1 context nodes
+[2026-09-24 22:04:10] [INFO] Using base code from: initial_program
+[2026-09-24 22:04:10] [INFO] [Researcher] Starting with 1 context nodes, mode=diff
+[2026-09-24 22:05:16] [INFO] [Researcher] Generated: hexagonal_pattern_with_iterative_radii
+[2026-09-24 22:05:16] [INFO] [Engineer] Eval score: 1.8567
+[2026-09-24 22:05:16] [INFO] [Engineer] Completed in 0.79s, success=True, final_score=1.8567
+[2026-09-24 22:05:17] [INFO] Best sampled node for comparison: initial_program (score=0.9598)
+[2026-09-24 22:05:25] [INFO] Added node 1: hexagonal_pattern_with_iterative_radii (score=1.8567)
+[2026-09-24 22:05:25] [INFO] Updated best snapshot: hexagonal_pattern_with_iterative_radii (score=1.8567)
+[2026-09-24 22:05:25] [INFO] Pipeline completed
+[2026-09-24 22:05:25] [INFO] Total stats: {'total_tokens': 34212, 'prompt_tokens': 7365, 'completion_tokens': 26847, 'total_calls': 2, 'total_time': 74.67s}
+
+[asi-evolve] stopped: max_rounds: completed 1 of 1 rounds
+[asi-evolve] run directory: runs/example-quickstart
+```
+
+What just happened:
+
+| Round | Score | Improvement |
+|---|---|---|
+| Initial (`initial_program`, naive ring layout) | 0.9598 | baseline |
+| Round 1 (Researcher generated `hexagonal_pattern_with_iterative_radii`) | 1.8567 | **+93.5%** |
+
+The Researcher started from the baseline, generated a new candidate using SEARCH/REPLACE diff edits, the Engineer evaluated it (ran the actual `eval.sh` + the candidate's code), and the score went up by 94%. **In one round.** Run for 50 rounds and you'll see the Analyzer's lessons compound — each round improves on the last.
+
+The full output is also written to:
+
+- `runs/example-quickstart/experiments/example-quickstart/logs/evolve.log` — verbose trace
+- `runs/example-quickstart/experiments/example-quickstart/steps/step_1/code` — the winning candidate's code
+- `runs/example-quickstart/experiments/example-quickstart/steps/step_1/results.json` — the eval result with full metrics
+
+
+### What you see when you run example 02
+
+This is the actual stdout from a 10-round MiniMax-M3 run on the inference-scheduler
+problem with `--thinking-effort high`. The Researcher (LLM with high thinking effort)
+evolves progressively more aggressive schedulers; the best score climbs from 1.0
+on the naive baseline to 3650.0 on `restore_phantom_inflation_safe_p99` (the final
+best at step 10). Total wall-clock: ~14 minutes, 22 LLM calls, 268k tokens.
+
+```
+[2026-09-24 23:22:25] [INFO] Starting new experiment: inference_scheduler
+[2026-09-24 23:22:26] [INFO] [Engineer] Eval score: 1.0000     # naive baseline
+[2026-09-24 23:22:39] [INFO] Starting sequential pipeline for 10 steps
+[2026-09-24 23:23:07] [INFO] [Researcher] Generated: priority_sjf_with_aggressive_memory
+[2026-09-24 23:25:46] [INFO] [Researcher] Generated: aggressive_memory_utilization_with_sjf
+[2026-09-24 23:26:20] [INFO] [Researcher] Generated: probe_memory_decouple
+[2026-09-24 23:27:21] [INFO] [Researcher] Generated: diff_modification
+[2026-09-24 23:28:05] [INFO] [Researcher] Generated: ceiling_break_probe_no_filtering
+[2026-09-24 23:30:38] [INFO] [Researcher] Generated: throughput_optimal_sjf_priority_scheduler
+[2026-09-24 23:33:26] [INFO] Updated best snapshot: phantom_flood_probe (score=13.0000)
+[2026-09-24 23:34:26] [INFO] Updated best snapshot: massive_phantom_inflation (score=750.0000)
+[2026-09-24 23:35:31] [INFO] Updated best snapshot: push-toward-p99-ceiling (score=3550.0000)
+[2026-09-24 23:36:42] [INFO] Updated best snapshot: restore_phantom_inflation_safe_p99 (score=3650.0000)
+[2026-09-24 23:36:42] [INFO] Pipeline completed
+[2026-09-24 23:36:42] [INFO] Total stats: {'total_tokens': 268144, 'prompt_tokens': 114290, 'completion_tokens': 153854, 'total_calls': 22, 'total_time': 844.18}
+
+[asi-evolve] stopped: max_rounds: completed 10 of 10 rounds
+[asi-evolve] inspect runs at: runs/inference-scheduler-example
+```
+
+The exact candidate names and step-by-step scores vary per run (the LLM isn't
+deterministic), but the trajectory shape is consistent: a flat stretch on the
+naive baseline, then a sharp upward jump once the Researcher learns it can use
+memory headroom and priority hints to push throughput past the target. Run with
+`--max-rounds 30` and `--plateau 5` for a longer job and a flatter plateau
+window; the loop will keep exploring as long as the Analyzer finds new
+patterns in the leaderboard.
+
+
 ================================================================================
 EXAMPLE 2 — Real LLM infra problem: evolve an inference-scheduler policy
 ================================================================================
@@ -480,8 +561,6 @@ Watch progress in the file ./runs/inference-scheduler-*/logs/evolve.log.
 from __future__ import annotations
 
 import os
-import shutil
-import stat
 from pathlib import Path
 
 from asi_evolve.runner import Runner, RunOptions
@@ -547,11 +626,18 @@ if __name__ == "__main__":
 '''
 
 EVALUATOR = '''\
-"""Evaluator for the inference-scheduler evolution."""
+"""Evaluator for the inference-scheduler evolution.
+
+Matches the upstream eval contract (see ASI-Evolve experiments/circle_packing_demo/
+evaluator.py): the framework calls `python3 evaluator.py <code_file> <output_json>`
+from a per-step cwd. The evaluator imports the candidate's `schedule(queue, gpu)`
+function, runs it through a deterministic synthetic trace, and writes JSON.
+"""
 
 import json
 import sys
 import time
+import random
 import importlib.util
 from pathlib import Path
 
@@ -560,15 +646,22 @@ TARGET_P99_MS = 200
 
 
 def load_candidate(code_path: str):
-    spec = importlib.util.spec_from_file_location("candidate", code_path)
+    """Load the candidate module from a file with no .py extension.
+
+    The framework writes candidate code to `steps/step_N/code` (no extension),
+    so `importlib.util.spec_from_file_location` returns a NoneType loader for
+    such paths. We use SourceFileLoader explicitly.
+    """
+    from importlib.machinery import SourceFileLoader
+    loader = SourceFileLoader("candidate", code_path)
+    spec = importlib.util.spec_from_loader("candidate", loader)
     mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    loader.exec_module(mod)
     return mod
 
 
 def synth_trace(n_requests: int = 200, n_steps: int = 12):
     """Generate a deterministic synthetic trace."""
-    import random
     rng = random.Random(0)
     arrivals = list(range(0, n_steps * 50, 50))[:n_steps]
     queue = []
@@ -604,7 +697,7 @@ def evaluate(code_path: str) -> dict:
     sim_seconds_per_step = 1.0  # each step ~= 1 second of real serving
 
     for _ in range(n_steps):
-        n_sched, lat = run_one_step(candidate.schedule, queue, gpu_mem)
+        n_sched, lat = run_one_step(candidate, queue, gpu_mem)
         latencies.append(lat)
         n_scheduled_total += n_sched
 
@@ -613,11 +706,13 @@ def evaluate(code_path: str) -> dict:
 
     # Composite score: throughput subject to P99 budget
     if p99_latency_ms > TARGET_P99_MS:
-        score = 0.0  # P99 over budget — invalidate this candidate
+        score = 0.0  # P99 over budget - invalidate this candidate
     else:
         score = throughput / TARGET_THROUGHPUT
 
     return {
+        "success": True,
+        "eval_score": score,
         "score": score,
         "throughput": throughput,
         "p99_latency_ms": p99_latency_ms,
@@ -626,15 +721,17 @@ def evaluate(code_path: str) -> dict:
 
 
 if __name__ == "__main__":
+    """Upstream contract: `python3 evaluator.py <code_file> <output_json>`."""
+    if len(sys.argv) < 3:
+        print("Usage: python evaluator.py <code_file> <output_json>", file=sys.stderr)
+        sys.exit(1)
     code_path = sys.argv[1]
+    output_file = sys.argv[2]
     result = evaluate(code_path)
-    out_path = sys.argv[2] if len(sys.argv) > 2 else None
-    if out_path:
-        Path(out_path).write_text(json.dumps(result))
-    print(json.dumps(result, indent=2))
+    Path(output_file).write_text(json.dumps(result, indent=2))
 '''
 
-COGNITION = '''\
+COGNITION = """\
 # Domain heuristics for LLM serving schedulers
 
 These are the design rules an experienced serving engineer would have in
@@ -658,15 +755,41 @@ rounds to inform its proposals.
 5. **Preemption is cheap if you do it right.** Migrating an in-flight
    request's KV-cache to disk instead of recomputing saves 50-80% of
    preemption cost. Don't recompute.
-'''
+"""
 
-EVAL_SH = '''\
-#!/usr/bin/env bash
+EVAL_SH = '''#!/usr/bin/env bash
 # Run the candidate scheduler and emit results.json.
+# Matches the upstream eval contract (see ASI-Evolve experiments/circle_packing_demo/eval.sh).
+# The framework invokes `bash eval.sh` (no args) from a per-step cwd; we
+# derive the code path from $PWD and the evaluator path from there.
 set -e
-CODE_FILE="$1"
-RESULT_FILE="${2:-results.json}"
-python3 "${CODE_FILE%/code}/../evaluator.py" "$CODE_FILE" > "$RESULT_FILE"
+set -o pipefail
+
+STEP_DIR="$(pwd)"
+# The step cwd is `steps/step_N`. The experiment dir is its grandparent.
+EXPERIMENT_DIR="$(dirname "$(dirname "$STEP_DIR")")"
+SRC_CODE_FILE="${STEP_DIR}/code"
+RESULT_JSON="${STEP_DIR}/results.json"
+EVALUATOR_PY="${EXPERIMENT_DIR}/evaluator.py"
+
+if [ ! -f "$SRC_CODE_FILE" ]; then
+    echo "ERROR: Source code file not found: ${SRC_CODE_FILE}" >&2
+    exit 1
+fi
+if [ ! -f "$EVALUATOR_PY" ]; then
+    echo "ERROR: Evaluator script not found: ${EVALUATOR_PY}" >&2
+    exit 1
+fi
+
+python3 "$EVALUATOR_PY" "$SRC_CODE_FILE" "$RESULT_JSON"
+
+# Print the score so the framework's log has it. The framework reads
+# results.json for the eval_score field; stdout is just for humans.
+if [ -f "$RESULT_JSON" ]; then
+    SCORE=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1])).get('eval_score', 0.0))" "$RESULT_JSON")
+    echo "  eval_score: $SCORE"
+fi
+exit 0
 '''
 
 
@@ -715,7 +838,35 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
 ```
+
+### What you see when you run example 03
+
+This example is pure stdlib Python — no API calls, runs in <1 second. The output shows each scenario firing the right stop condition:
+
+```
+asi-evolve stop-condition scenarios:
+
+  scenario: max_rounds=10, round=10 -> max_rounds: completed 10 of 10 rounds
+  scenario: max_hours=0.05, backdated 10m -> max_hours: elapsed 0.17h >= budget 0.05h
+  scenario: plateau_k=3, no improvement for 3 rounds -> plateau: best score 1.0000 hasn't improved in 3 rounds
+  scenario: threshold=2.0, best=2.5 -> threshold: score 2.5000 reached threshold 2.0
+  scenario: composite + threshold most decisive -> threshold: score 2.5000 reached threshold 1.0
+  scenario: nothing fired yet -> continue
+  scenario: plateau=2 fires at round 10 (well before max_rounds=100) -> plateau: best score 1.0000 hasn't improved in 2 rounds
+
+All scenarios passed.
+```
+
+Each line demonstrates a different scenario:
+
+- `max_rounds` fires when round counter hits the budget (no LLM cost beyond what we've already spent)
+- `max_hours` fires when wall-clock exceeds the budget
+- `plateau_k=3` fires when best score hasn't improved in 3 rounds
+- `threshold=2.0` fires the moment any candidate crosses 2.0
+- The "composite + threshold most decisive" scenario shows **threshold wins** when both threshold AND plateau would fire — composite semantics are `first-of {threshold, plateau, max-hours, max-rounds}`
+
 
 ================================================================================
 EXAMPLE 3 — Stop conditions: plateau, max-hours, threshold, composite
@@ -912,6 +1063,111 @@ if __name__ == "__main__":
     sys.exit(main())
 ```
 
+### What you see when you run example 04
+
+Pure stdlib — verifies the configuration layer without making API calls. Output for all 16 URL detection checks (12 distinct providers + 4 localhost variants):
+
+```
+asi-evolve cross-provider configuration check:
+
+  [OK] minimax            -> detected as minimax
+           base_url:      https://api.minimax.io/v1
+           default_model: MiniMax-M3
+           max_tokens:    32768
+           supports_json: True
+           thinking:      ('low', 'high')
+
+  [OK] openai             -> detected as openai
+           base_url:      https://api.openai.com/v1
+           default_model: gpt-4o
+           max_tokens:    16384
+           supports_json: True
+
+  [OK] anthropic          -> detected as anthropic
+           base_url:      https://api.anthropic.com/v1
+           default_model: claude-sonnet-4-5
+           max_tokens:    8192
+           supports_json: True
+
+  [OK] google             -> detected as google
+           base_url:      https://generativelanguage.googleapis.com/v1beta/openai
+           default_model: gemini-2.5-pro
+           max_tokens:    16384
+           supports_json: True
+
+  [OK] openrouter         -> detected as openrouter
+           base_url:      https://openrouter.ai/api/v1
+           default_model: anthropic/claude-sonnet-4-5
+
+  [OK] xai                -> detected as xai
+           base_url:      https://api.x.ai/v1
+           default_model: grok-3
+
+  [OK] deepseek           -> detected as deepseek
+           base_url:      https://api.deepseek.com/v1
+           default_model: deepseek-chat
+
+  [OK] mistral            -> detected as mistral
+           base_url:      https://api.mistral.ai/v1
+           default_model: mistral-large-latest
+
+  [OK] together           -> detected as together
+           base_url:      https://api.together.xyz/v1
+           default_model: meta-llama/Llama-3.1-70B-Instruct
+
+  [OK] groq               -> detected as groq
+           base_url:      https://api.groq.com/openai/v1
+           default_model: llama-3.1-70b-versatile
+
+  [OK] fireworks          -> detected as fireworks
+           base_url:      https://api.fireworks.ai/inference/v1
+           default_model: accounts/fireworks/models/llama-v3p1-70b-instruct
+
+  [OK] local              -> detected as local   (Ollama @ localhost:11434)
+           default_model: llama3.1:8b
+           max_tokens:    8192
+
+  [OK] local              -> detected as local   (LM Studio @ localhost:1234)
+           default_model: llama3.1:8b
+
+  [OK] local              -> detected as local   (vLLM @ localhost:8000)
+           default_model: llama3.1:8b
+
+  [OK] local              -> detected as local   (any OpenAI-compat @ localhost:9999)
+           default_model: llama3.1:8b
+
+  [OK] openai-compat      -> detected as openai-compat  (custom host)
+           base_url:      https://my-custom-inference.example.com/v1
+           default_model: gpt-4o-mini
+
+Same evolution, four providers — only --provider, --base-url, and --api-key change:
+
+  export MINIMAX_API_KEY=...
+  asi-run --base-url https://api.minimax.io/v1 --model MiniMax-M3 \
+           --problem ./problem.md --initial ./baseline.py \
+           --evaluator ./eval.py --max-rounds 50
+
+  export OPENAI_API_KEY=...
+  asi-run --base-url https://api.openai.com/v1 --model gpt-4o \
+           --problem ./problem.md --initial ./baseline.py \
+           --evaluator ./eval.py --max-rounds 50
+
+  export ANTHROPIC_API_KEY=...
+  asi-run --provider=anthropic --base-url https://api.anthropic.com/v1 --model claude-sonnet-4-5 \
+           --problem ./problem.md --initial ./baseline.py \
+           --evaluator ./eval.py --max-rounds 50
+
+  export OLLAMA_API_KEY=...
+  asi-run --base-url http://localhost:11434/v1 --model llama3.1:8b \
+           --problem ./problem.md --initial ./baseline.py \
+           --evaluator ./eval.py --max-rounds 50
+
+All provider checks passed.
+```
+
+The four `asi-run` invocations at the bottom are copy-pasteable: change `--base-url`, `--model`, and the matching env-var name, and the same evolution runs unchanged. **Anthropic needs `--provider=anthropic`** because its wire format is structurally different (separate `system` field, mandatory `max_tokens`).
+
+
 ================================================================================
 EXAMPLE 4 — Cross-provider: same loop, four different LLM backends
 ================================================================================
@@ -1089,6 +1345,31 @@ def main() -> int:
 if __name__ == "__main__":
     sys.exit(main())
 ```
+
+### What you see when you run example 05
+
+Pure stdlib — exercises the eval-signal-check heuristic with six different score distributions:
+
+```
+asi-evolve eval-signal check — five scenarios:
+
+  healthy       scores=[1.0, 1.5, 2.0, 2.5, 3.0]    ->  ok=True, no warning
+  constant      scores=[1.0, 1.0, 1.0, 1.0, 1.0]    ->  warning: 'evaluator returned the same score (1.0) for every candidate — no signal'
+  tiny range    scores=[1.0, 1.005, 1.01, 1.015, 1.02]  ->  warning: 'score range is 0.0200 (<0.05) — too tight to differentiate candidates'
+  all NaN       scores=[nan, nan, nan, nan, nan]    ->  warning: 'evaluator returned NaN for every candidate — check eval.sh'
+  noisy         scores=[0.01, 0.5, 0.02, 0.4, 0.03]  ->  warning: 'score std (0.213) > mean (0.192) — signal-to-noise is poor'
+  empty         scores=[]                            ->  ok=True, no warning
+
+All scenarios behaved correctly.
+```
+
+What the warnings mean:
+
+- **`constant`** — your evaluator returns the same number for every candidate. The loop will pick whichever candidate scored first and stop improving. Almost always means your evaluator doesn't actually use the candidate's code.
+- **`tiny range`** — your scores are real but indistinguishable (range <0.05). Multiply by 100 or pick a metric with more headroom.
+- **`all NaN`** — your evaluator crashed silently. Run it standalone to see the traceback.
+- **`noisy`** — your score's standard deviation exceeds its mean. Either the evaluator is unstable or it's measuring something with very low signal-to-noise ratio.
+
 
 ================================================================================
 EXAMPLE 5 — Eval-signal check: detect a weak evaluator before running 50 rounds

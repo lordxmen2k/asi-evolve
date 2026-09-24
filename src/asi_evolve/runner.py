@@ -475,6 +475,18 @@ class Runner:
             eval_script=self.opts.eval_script,
         )
 
+        # 4. Resolve eval_script to absolute path. The upstream Engineer's
+        # `bash <eval_script>` is invoked from a per-step cwd, so relative
+        # paths break. Resolve once here so the path is always valid.
+        if self.opts.eval_script is not None:
+            abs_eval_script = Path(self.opts.eval_script).resolve()
+            if not abs_eval_script.exists():
+                raise FileNotFoundError(
+                    f"asi-evolve: eval script not found: {abs_eval_script}"
+                )
+        else:
+            abs_eval_script = None
+
         # 4. Build config + write to experiment dir
         config = build_config(
             experiment_name=self.opts.name,
@@ -550,7 +562,7 @@ class Runner:
                 # (Future v0.2: replace with true single-step API.)
                 pipeline.run(
                     max_steps=self.opts.max_rounds,
-                    eval_script=str(self.opts.eval_script or (exp_dir / "eval.sh")),
+                    eval_script=str(abs_eval_script or (exp_dir / "eval.sh")),
                     sample_n=self.opts.sample_n,
                 )
 
