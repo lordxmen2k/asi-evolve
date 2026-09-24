@@ -36,3 +36,8 @@ models_cache/
 # but /tmp symlinks resolve into the vendored tree)
 runs-*
 work/
+tracked=no
+
+# GitHub Actions workflow - tracked locally but not pushed via PAT scope
+# Re-enable push with a token that has 'workflow' scope when ready
+.github/workflows/*.yml
