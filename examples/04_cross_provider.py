@@ -91,6 +91,8 @@ from asi_evolve.providers import detect_provider, provider_config
 
 
 # A canonical set of providers to verify. Add more here as we add adapters.
+# All localhost-based servers map to "local" — the wrapper can't tell Ollama
+# from LM Studio from the URL alone, and that's fine (both speak OpenAI-compat).
 CANONICAL_PROVIDERS = [
     ("minimax",  "https://api.minimax.io/v1"),
     ("openai",   "https://api.openai.com/v1"),
@@ -103,10 +105,11 @@ CANONICAL_PROVIDERS = [
     ("together", "https://api.together.xyz/v1"),
     ("groq",     "https://api.groq.com/openai/v1"),
     ("fireworks","https://api.fireworks.ai/inference/v1"),
-    ("local-ollama",  "http://localhost:11434/v1"),
-    ("local-lmstudio","http://localhost:1234/v1"),
-    ("local-vllm",    "http://localhost:8000/v1"),
-    ("local-other",   "http://localhost:9999/v1"),
+    ("local",    "http://localhost:11434/v1"),     # Ollama
+    ("local",    "http://localhost:1234/v1"),     # LM Studio
+    ("local",    "http://localhost:8000/v1"),     # vLLM
+    ("local",    "http://localhost:9999/v1"),     # any other OpenAI-compat
+    ("openai-compat", "https://my-custom-inference.example.com/v1"),  # unknown
 ]
 
 

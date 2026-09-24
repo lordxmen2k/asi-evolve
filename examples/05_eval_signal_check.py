@@ -118,7 +118,7 @@ def main() -> int:
     assert r.ok is False and r.all_nan is True, r
     print(f"  all NaN       scores={nan}  ->  {show(r)}")
 
-    # 5. High variance: signal-to-noise bad — wild swings on a near-zero mean
+    # 5. High variance: wild swings on a near-zero mean
     noisy = [0.01, 0.50, 0.02, 0.40, 0.03]
     r = eval_signal_check(noisy)
     assert r.ok is False, r
