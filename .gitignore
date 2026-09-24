@@ -35,3 +35,4 @@ models_cache/
 # Stray experiment folders from test runs (also matched by # Run artifacts above,
 # but /tmp symlinks resolve into the vendored tree)
 runs-*
+work/
