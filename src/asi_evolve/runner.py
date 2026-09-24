@@ -28,7 +28,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional, Callable, Any
 
-from asi_evolve._vendor.ASI_Evolve.pipeline import Pipeline
+# Lazy imports — the vendored upstream pulls in faiss, torch, sentence-transformers
+# which take ~20s to load. Defer to inside Runner.run() so --help stays fast.
+# from asi_evolve._vendor.ASI_Evolve.pipeline import Pipeline   # lazy
 from asi_evolve.providers import detect_provider, provider_config, preprocess_response
 
 
@@ -512,8 +514,9 @@ class Runner:
                 shutil.rmtree(vendor_link)
         vendor_link.symlink_to(exp_dir.resolve())
 
-        # 7. Construct the vendored Pipeline
-        pipeline = Pipeline(
+        # 7. Construct the vendored Pipeline (lazy import — heavy transitive deps)
+        from asi_evolve._vendor.ASI_Evolve.pipeline import Pipeline as _Pipeline
+        pipeline = _Pipeline(
             config_path=str(config_path),
             experiment_name=self.opts.name,
         )
