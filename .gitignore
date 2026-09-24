@@ -30,3 +30,4 @@ Thumbs.db
 # Large model caches (downloaded by sentence-transformers)
 .cache/
 models_cache/
+# Run artifacts

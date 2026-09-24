@@ -57,52 +57,89 @@ def create_app(runner, run_dir: Path) -> Flask:
 
     @app.route("/api/run/<run_id>/best")
     def best(run_id):
-        r = app.config["runner"]
-        # Try to pull best from the vendored pipeline if available
-        try:
-            best_node = r._pipeline.get_best_node() if r._pipeline else None
-        except AttributeError:
-            best_node = None
-        if best_node is None:
-            return jsonify({"candidates": []})
-        return jsonify({
-            "candidates": [{
-                "name": best_node.name,
-                "score": best_node.score,
-                "motivation": best_node.motivation[:400] if best_node.motivation else "",
-                "code": getattr(best_node, "code", ""),
-            }],
-        })
+        # Pull the best candidate from disk (more reliable than the in-memory
+        # pipeline reference, which the runner doesn't keep around).
+        best_dir = Path(app.config["run_dir"]) / "experiments" / run_id / "steps" / "best"
+        candidates = []
+        if best_dir.exists():
+            for step_dir in sorted(best_dir.iterdir(), reverse=True):
+                code_path = step_dir / "code"
+                meta_path = step_dir / "metadata.json"
+                if not code_path.exists():
+                    continue
+                try:
+                    code = code_path.read_text()
+                    meta = json.loads(meta_path.read_text()) if meta_path.exists() else {}
+                    candidates.append({
+                        "name": step_dir.name,
+                        "code": code,
+                        "score": meta.get("score"),
+                        "motivation": (meta.get("motivation") or "")[:400],
+                    })
+                    break  # just the latest-best for now
+                except Exception:
+                    pass
+        return jsonify({"candidates": candidates})
 
     @app.route("/api/run/<run_id>/history")
     def history(run_id):
-        steps_dir = Path(app.config["run_dir"]) / "experiments" / app.config["run_id"] / "steps"
+        # Upstream writes step dirs at steps/step_0_initial/, steps/step_1/, etc.
+        # Each contains code, results.json, eval.log. We pull score + name from
+        # results.json (which is the eval-script's output) and short-prefix the
+        # step_dir name to extract the round number.
+        steps_dir = Path(app.config["run_dir"]) / "experiments" / run_id / "steps"
         history = []
-        if steps_dir.exists():
-            for step_dir in sorted(steps_dir.iterdir()):
-                if not step_dir.is_dir():
-                    continue
+        if not steps_dir.exists():
+            return jsonify({"history": []})
+
+        for step_dir in sorted(steps_dir.iterdir()):
+            if not step_dir.is_dir():
+                continue
+
+            # Pull round from the directory name: "step_0_initial" -> 0, "step_3" -> 3
+            step_num: int | None = None
+            name = step_dir.name
+            if name.startswith("step_"):
+                tail = name[len("step_"):]
+                digits = ""
+                for ch in tail:
+                    if ch.isdigit():
+                        digits += ch
+                    else:
+                        break
+                if digits:
+                    try:
+                        step_num = int(digits)
+                    except ValueError:
+                        pass
+
+            # Build the row from whatever the runner wrote
+            row: dict = {"round": step_num, "name": name, "metadata": {}}
+            results_path = step_dir / "results.json"
+            if results_path.exists():
                 try:
-                    step_num = int(step_dir.name)
-                except ValueError:
-                    continue
-                meta_path = step_dir / "metadata.json"
-                if meta_path.exists():
-                    history.append({
-                        "round": step_num,
-                        "metadata": json.loads(meta_path.read_text()),
-                    })
+                    res = json.loads(results_path.read_text())
+                    row["metadata"] = res
+                    row["score"] = res.get("score")
+                except Exception:
+                    pass
+
+            # Skip the steps/best mirror — only show real rounds
+            if name.startswith("step_") and step_num is not None:
+                history.append(row)
+
         return jsonify({"history": history})
 
     @app.route("/api/run/<run_id>/cognition")
     def cognition(run_id):
-        cog_dir = Path(app.config["run_dir"]) / "experiments" / app.config["run_id"] / "cognition_data"
+        cog_dir = Path(app.config["run_dir"]) / "experiments" / run_id / "cognition_data"
         items = []
-        for f in sorted(cog_dir.glob("cognition_*.json")):
-            try:
-                items.append(json.loads(f.read_text()))
-            except Exception:
-                pass
+        if cog_dir.exists():
+            for f in sorted(cog_dir.glob("cognition_*.json")):
+                try:
+                    items.append(json.loads(f.read_text()))
+                except Exception:
+                    pass
         return jsonify({"items": items, "count": len(items)})
 
     @app.route("/api/run/<run_id>/stop")
@@ -116,12 +153,14 @@ def create_app(runner, run_dir: Path) -> Flask:
         runs_dir = Path(app.config["run_dir"])
         runs = []
         if runs_dir.exists():
-            for exp_dir in sorted((runs_dir / "experiments").iterdir() if (runs_dir / "experiments").exists() else []):
-                if exp_dir.is_dir():
-                    runs.append({
-                        "name": exp_dir.name,
-                        "created_at": exp_dir.stat().st_mtime,
-                    })
+            exp_root = runs_dir / "experiments"
+            if exp_root.exists():
+                for exp_dir in sorted(exp_root.iterdir()):
+                    if exp_dir.is_dir():
+                        runs.append({
+                            "name": exp_dir.name,
+                            "created_at": exp_dir.stat().st_mtime,
+                        })
         return jsonify({"runs": runs})
 
     return app
