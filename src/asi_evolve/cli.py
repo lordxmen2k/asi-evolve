@@ -1,0 +1,311 @@
+"""asi-evolve CLI entry point.
+
+Usage:
+    asi-run [options]
+
+The CLI is the canonical interface. Pass `--serve` to also boot the Flask
+dashboard for live monitoring. Most flags map directly to RunOptions fields.
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+from pathlib import Path
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        prog="asi-run",
+        description=(
+            "asi-evolve — run the ASI_Evolve autonomous evolutionary-search loop. "
+            "Give it a problem, an initial candidate, and an evaluator script; "
+            "asi-evolve will iterate until it finds a better solution."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  asi-run --problem ./problem.md --initial ./baseline.py \\
+          --evaluator ./eval.py --max-rounds 50
+
+  asi-run --serve --port 5000 --problem ./problem.md \\
+          --initial ./baseline.py --evaluator ./eval.py
+
+  asi-run --provider minimax --model MiniMax-M3 \\
+          --problem ./problem.md --initial ./baseline.py \\
+          --evaluator ./eval.py --thinking-effort-high
+        """,
+    )
+
+    # --- Required: problem + initial + evaluator ---
+    parser.add_argument(
+        "--problem", "-p",
+        type=Path, required=True,
+        help="Path to a markdown/text file describing the problem.",
+    )
+    parser.add_argument(
+        "--initial", "-i",
+        type=Path, required=True,
+        help="Path to the initial candidate code (baseline to evolve from).",
+    )
+    parser.add_argument(
+        "--evaluator", "-e",
+        type=Path, required=True,
+        help="Path to a Python file containing the evaluator function.",
+    )
+    parser.add_argument(
+        "--eval-script",
+        type=Path, default=None,
+        help="Path to a shell wrapper around the evaluator. Defaults to '<evaluator>.sh'.",
+    )
+    parser.add_argument(
+        "--cognition", "-c",
+        type=Path, default=None,
+        help="Optional: a paper.md, paper.pdf (auto-converted), or init_cognition.py.",
+    )
+
+    # --- Output ---
+    parser.add_argument(
+        "--name", "-n",
+        type=str, default=None,
+        help="Experiment name. Defaults to a timestamped slug.",
+    )
+    parser.add_argument(
+        "--output", "-o",
+        type=Path, default=None,
+        help="Output directory for runs/. Defaults to runs/<name>-<ts>/.",
+    )
+
+    # --- Provider ---
+    parser.add_argument(
+        "--provider",
+        type=str, default="minimax",
+        choices=["openai", "anthropic", "minimax", "google", "openrouter",
+                 "xai", "deepseek", "mistral", "together", "groq", "fireworks",
+                 "local", "openai-compat"],
+        help="LLM provider. Default: minimax.",
+    )
+    parser.add_argument(
+        "--base-url",
+        type=str, default="https://api.minimax.io/v1",
+        help="API base URL. Default: https://api.minimax.io/v1 (MiniMax).",
+    )
+    parser.add_argument(
+        "--api-key", "-k",
+        type=str, default=None,
+        help="API key. Defaults to the MINIMAX_API_KEY env var (or provider-specific).",
+    )
+    parser.add_argument(
+        "--model", "-m",
+        type=str, default=None,
+        help="Model name. Defaults to the per-provider canonical model.",
+    )
+    parser.add_argument(
+        "--temperature", "-T",
+        type=float, default=0.0,
+        help="Sampling temperature. Default 0.0 (deterministic).",
+    )
+    parser.add_argument(
+        "--top-p",
+        type=float, default=0.8,
+        help="Top-p sampling. Default 0.8.",
+    )
+    parser.add_argument(
+        "--max-tokens",
+        type=int, default=32768,
+        help="Max tokens per response. Default 32768 (covers thinking+answer).",
+    )
+
+    # --- MiniMax thinking effort ---
+    parser.add_argument(
+        "--thinking-effort",
+        type=str, default=None, choices=["low", "high"],
+        help="Thinking effort for MiniMax-M3 (low=cheap, high=careful).",
+    )
+    parser.add_argument(
+        "--thinking-effort-low",
+        action="store_true",
+        help="Shortcut: --thinking-effort low.",
+    )
+    parser.add_argument(
+        "--thinking-effort-high",
+        action="store_true",
+        help="Shortcut: --thinking-effort high.",
+    )
+
+    # --- Loop ---
+    parser.add_argument(
+        "--max-rounds",
+        type=int, default=50,
+        help="Maximum evolution rounds. Default 50.",
+    )
+    parser.add_argument(
+        "--sample-n",
+        type=int, default=3,
+        help="Number of nodes sampled per round. Default 3.",
+    )
+    parser.add_argument(
+        "--max-hours",
+        type=float, default=None,
+        help="Wall-clock budget in hours. Stops when exceeded.",
+    )
+    parser.add_argument(
+        "--plateau",
+        type=int, default=None,
+        help="Stop after K rounds without a new best score.",
+    )
+    parser.add_argument(
+        "--threshold",
+        type=float, default=None,
+        help="Stop when any candidate reaches this score.",
+    )
+
+    # --- Surface ---
+    parser.add_argument(
+        "--serve",
+        action="store_true",
+        help="Boot the Flask dashboard in parallel with the run.",
+    )
+    parser.add_argument(
+        "--port",
+        type=int, default=5000,
+        help="Port for --serve. Default 5000.",
+    )
+    parser.add_argument(
+        "--host",
+        type=str, default="127.0.0.1",
+        help="Host for --serve. Default 127.0.0.1.",
+    )
+
+    args = parser.parse_args()
+
+    # Resolve API key from env if not passed
+    if args.api_key is None:
+        env_var_map = {
+            "openai": "OPENAI_API_KEY",
+            "anthropic": "ANTHROPIC_API_KEY",
+            "minimax": "MINIMAX_API_KEY",
+            "google": "GOOGLE_API_KEY",
+            "openrouter": "OPENROUTER_API_KEY",
+            "xai": "XAI_API_KEY",
+            "deepseek": "DEEPSEEK_API_KEY",
+            "mistral": "MISTRAL_API_KEY",
+            "together": "TOGETHER_API_KEY",
+            "groq": "GROQ_API_KEY",
+            "fireworks": "FIREWORKS_API_KEY",
+            "local": "LOCAL_API_KEY",
+            "openai-compat": "OPENAI_API_KEY",
+        }
+        env_var = env_var_map.get(args.provider, "OPENAI_API_KEY")
+        args.api_key = os.environ.get(env_var, "")
+        if not args.api_key:
+            print(
+                f"asi-evolve: no API key. Set ${env_var} or pass --api-key.",
+                file=sys.stderr,
+            )
+            return 2
+
+    # Resolve model from per-provider default if not passed
+    if args.model is None:
+        from asi_evolve.providers import detect_provider, provider_config
+        family = detect_provider(args.base_url)
+        pc = provider_config(family, args.base_url)
+        args.model = pc.default_model
+
+    # Thinking effort shortcuts
+    if args.thinking_effort_low:
+        args.thinking_effort = "low"
+    elif args.thinking_effort_high:
+        args.thinking_effort = "high"
+
+    # Per-agent thinking config (researcher=high, manager=high, engineer=low, analyzer=low)
+    per_agent = None
+    if args.thinking_effort is None and args.provider == "minimax":
+        # Default MiniMax config: high on researcher + manager, low elsewhere
+        per_agent = {
+            "researcher": "high",
+            "manager": "high",
+            "engineer": "low",
+            "analyzer": "low",
+        }
+
+    # Name fallback
+    if args.name is None:
+        import time
+        args.name = f"asi-evolve-{time.strftime('%Y%m%d-%H%M%S')}"
+
+    # Validate required files exist (fail-fast, the kronos-finance way)
+    for path in (args.problem, args.initial, args.evaluator):
+        if not path.exists():
+            print(f"asi-evolve: input file not found: {path}", file=sys.stderr)
+            return 2
+    if args.cognition is not None and not args.cognition.exists():
+        print(f"asi-evolve: --cognition file not found: {args.cognition}", file=sys.stderr)
+        return 2
+
+    # Build RunOptions
+    from asi_evolve.runner import Runner, RunOptions, StopReason
+
+    options = RunOptions(
+        name=args.name,
+        problem=args.problem,
+        initial_program=args.initial,
+        evaluator=args.evaluator,
+        eval_script=args.eval_script,
+        cognition=args.cognition,
+        provider=args.provider,
+        base_url=args.base_url,
+        api_key=args.api_key,
+        model=args.model,
+        temperature=args.temperature,
+        top_p=args.top_p,
+        max_tokens=args.max_tokens,
+        thinking_effort=args.thinking_effort,
+        per_agent_thinking=per_agent,
+        max_rounds=args.max_rounds,
+        sample_n=args.sample_n,
+        max_hours=args.max_hours,
+        plateau_k=args.plateau,
+        threshold=args.threshold,
+        output_dir=args.output,
+    )
+
+    runner = Runner(options)
+
+    # If --serve, boot the Flask dashboard in a background thread
+    dashboard_thread = None
+    if args.serve:
+        try:
+            from asi_evolve.serve import start_dashboard_thread
+            dashboard_thread = start_dashboard_thread(
+                runner=runner,
+                host=args.host,
+                port=args.port,
+                run_dir=options.output_dir or Path("runs"),
+            )
+            print(f"[serve] dashboard at http://{args.host}:{args.port}", file=sys.stderr)
+        except ImportError as e:
+            print(f"asi-evolve: --serve requires flask (pip install asi-evolve[serve])", file=sys.stderr)
+            return 1
+
+    # Run the loop
+    print(f"[asi-evolve] starting run '{args.name}'", file=sys.stderr)
+    print(f"[asi-evolve] provider={args.provider} model={args.model}", file=sys.stderr)
+    print(f"[asi-evolve] problem={args.problem}", file=sys.stderr)
+    print(f"[asi-evolve] output={options.output_dir}", file=sys.stderr)
+
+    try:
+        reason: StopReason = runner.run()
+    except KeyboardInterrupt:
+        print("\n[asi-evolve] interrupted by user", file=sys.stderr)
+        return 130
+    except Exception as e:
+        print(f"\n[asi-evolve] fatal: {e}", file=sys.stderr)
+        return 1
+
+    print(f"\n[asi-evolve] stopped: {reason}", file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

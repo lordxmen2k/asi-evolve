@@ -1,0 +1,86 @@
+[build-system]
+requires = ["setuptools>=60.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "asi-evolve"
+version = "0.1.0"
+description = "Pythonic wrapper around the ASI_Evolve (arXiv:2603.29640) autonomous evolutionary-search framework. Give it a problem and an evaluator; it runs until it finds a solution. CLI + --serve dashboard, cross-provider."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+authors = [
+    { name = "lordxmen2k", email = "lordxmen2k@users.noreply.github.com" },
+]
+keywords = [
+    "ai",
+    "llm",
+    "evolution",
+    "agent",
+    "asi-evolve",
+    "evolutionary-search",
+    "automl",
+    "research",
+    "optimization",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+dependencies = [
+    "openai>=1.0.0",
+    "pyyaml>=6.0",
+    "jinja2>=3.0",
+    "numpy>=1.20.0",
+    "faiss-cpu>=1.7.0",
+    "sentence-transformers>=2.2.0",
+    "rich>=13.0.0",
+    "flask>=2.3.0",
+]
+
+[project.optional-dependencies]
+anthropic = ["anthropic>=0.20.0"]
+dev = [
+    "pytest>=7.0",
+    "pytest-cov>=4.0",
+    "build>=1.0",
+    "twine>=4.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/lordxmen2k/asi-evolve"
+Repository = "https://github.com/lordxmen2k/asi-evolve"
+Paper = "https://arxiv.org/abs/2603.29640"
+Upstream = "https://github.com/GAIR-NLP/ASI_Evolve"
+
+[project.scripts]
+asi-run = "asi_evolve.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+asi_evolve = [
+    "templates/*.html",
+    "static/css/*.css",
+    "static/js/*.js",
+    "_vendor/ASI_Evolve/**/*.yaml",
+    "_vendor/ASI_Evolve/**/*.jinja2",
+    "_vendor/ASI_Evolve/**/*.j2",
+    "_vendor/ASI_Evolve/assets/*",
+    "_vendor/ASI_Evolve/experiments/circle_packing_demo/**/*",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+addopts = "-v --tb=short"

@@ -1,0 +1,627 @@
+"""Core runner for asi-evolve.
+
+This is the thin orchestrator layer between the user-facing CLI and the
+vendored upstream Pipeline. It does four things the upstream entrypoint
+doesn't:
+
+  1. Builds the upstream experiment folder layout from CLI flags
+     (problem/initial/evaluator/cognition → experiments/<name>/...)
+  2. Rewrites the config.yaml to point at the right provider, with
+     per-agent thinking-effort config if applicable
+  3. Wraps the LLM client so MiniMax `<think>` blocks get stripped
+     before the upstream JSON parser sees them
+  4. Implements stop conditions (plateau / max-hours / threshold / composite)
+     that the upstream framework doesn't have
+
+Everything else delegates to the vendored `Pipeline` class.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Optional, Callable, Any
+
+from asi_evolve._vendor.ASI_Evolve.pipeline import Pipeline
+from asi_evolve.providers import detect_provider, provider_config, preprocess_response
+
+
+# ===========================================================================
+# Experiment folder builder
+# ===========================================================================
+
+def build_experiment_folder(
+    *,
+    name: str,
+    base_dir: Path,
+    problem: str | Path,
+    initial_program: str | Path,
+    evaluator: str | Path,
+    cognition: str | Path | None = None,
+    eval_script: str | Path | None = None,
+) -> Path:
+    """Create an upstream-compatible experiment folder from CLI inputs.
+
+    Upstream expects:
+        experiments/<name>/
+        ├── input.md           (problem description)
+        ├── initial_program    (baseline code)
+        ├── evaluator.py       (eval function)
+        ├── init_cognition.py  (cognition store init)
+        ├── eval.sh            (eval wrapper)
+        ├── config.yaml        (merged config)
+        └── prompts/           (per-experiment prompt overrides; optional)
+
+    Returns the path to the experiment directory.
+    """
+    exp_dir = base_dir / "experiments" / name
+    exp_dir.mkdir(parents=True, exist_ok=True)
+    (exp_dir / "steps").mkdir(exist_ok=True)
+
+    # input.md
+    _copy_text_file(problem, exp_dir / "input.md")
+
+    # initial_program
+    _copy_text_file(initial_program, exp_dir / "initial_program")
+
+    # evaluator.py
+    _copy_text_file(evaluator, exp_dir / "evaluator.py")
+
+    # init_cognition.py - either copy provided, or auto-generate a stub
+    if cognition is not None:
+        target_init = exp_dir / "init_cognition.py"
+        # The provided file may or may not actually be a script — many
+        # users will just pass a paper.md. We accept either.
+        if str(cognition).endswith(".py"):
+            _copy_text_file(cognition, target_init)
+        else:
+            # Auto-wrap a non-Python cognition file into a stub init script
+            target_init.write_text(
+                _make_cognition_init_stub(cognition)
+            )
+    else:
+        # No cognition supplied — use a minimal stub
+        (exp_dir / "init_cognition.py").write_text(
+            "from pathlib import Path\n"
+            "from asi_evolve._vendor.ASI_Evolve.cognition import Cognition\n"
+            "from asi_evolve._vendor.ASI_Evolve.utils.structures import CognitionItem\n\n"
+            "def init_cognition(storage_dir: str):\n"
+            "    cog = Cognition(storage_dir=storage_dir)\n"
+            "    cog.add(CognitionItem(\n"
+            "        content='No prior domain knowledge provided.',\n"
+            "        source='user'\n"
+            "    ))\n"
+            "    cog._save()\n"
+            "    return cog\n\n"
+            "if __name__ == '__main__':\n"
+            "    cog = init_cognition('./cognition_data')\n"
+            "    print(f'Loaded {len(cog)} cognition items')\n"
+        )
+
+    # eval.sh — wrapper around evaluator.py
+    if eval_script is None:
+        eval_script_text = (
+            "#!/usr/bin/env bash\n"
+            "set -e\n"
+            f"python \"{exp_dir / 'evaluator.py'}\" \"$1\"\n"
+        )
+    else:
+        # Copy the user's eval.sh verbatim
+        eval_script_text = Path(eval_script).read_text()
+    eval_sh_path = exp_dir / "eval.sh"
+    eval_sh_path.write_text(eval_script_text)
+    eval_sh_path.chmod(0o755)
+
+    return exp_dir
+
+
+def _copy_text_file(src: str | Path, dst: Path) -> None:
+    """Copy a file (text or binary) to dst, raising if source missing."""
+    src = Path(src)
+    if not src.exists():
+        raise FileNotFoundError(
+            f"asi-evolve: input file not found: {src}\n"
+            f"  Tip: pass absolute paths or paths relative to the run dir."
+        )
+    if src.is_dir():
+        raise IsADirectoryError(f"asi-evolve: expected file, got directory: {src}")
+    shutil.copy2(src, dst)
+
+
+def _make_cognition_init_stub(cognition_src: Path) -> str:
+    """Build an init_cognition.py that imports a text file as a CognitionItem."""
+    src = Path(cognition_src).resolve()
+    return (
+        "\"\"\"Auto-generated init_cognition.py — wraps a text file as a single cognition item.\"\"\"\n"
+        "from pathlib import Path\n"
+        "from asi_evolve._vendor.ASI_Evolve.cognition import Cognition\n"
+        "from asi_evolve._vendor.ASI_Evolve.utils.structures import CognitionItem\n\n"
+        f"_CURRICULUM = Path({str(src)!r}).read_text(encoding='utf-8')\n\n"
+        "def init_cognition(storage_dir: str):\n"
+        "    cog = Cognition(storage_dir=storage_dir)\n"
+        "    cog.add(CognitionItem(content=_CURRICULUM[:8000], source='curriculum'))\n"
+        "    cog._save()\n"
+        "    return cog\n\n"
+        "if __name__ == '__main__':\n"
+        "    cog = init_cognition('./cognition_data')\n"
+        "    print(f'Loaded {len(cog)} cognition items')\n"
+    )
+
+
+# ===========================================================================
+# Config rewriting
+# ===========================================================================
+
+def build_config(
+    *,
+    experiment_name: str,
+    provider: str,
+    base_url: str,
+    api_key: str,
+    model: str,
+    temperature: float = 0.0,
+    top_p: float = 0.8,
+    max_tokens: int = 16384,
+    thinking_effort: Optional[str] = None,    # 'low' / 'high' / None
+    per_agent_thinking: Optional[dict[str, str]] = None,
+    max_rounds: int = 50,
+    sample_n: int = 3,
+) -> dict:
+    """Build an upstream-compatible config dict.
+
+    The upstream Pipeline reads from this and serializes to YAML itself.
+    """
+    # Per-agent thinking-effort maps to per-call extra_body injection (handled
+    # via the patched chat method). The upstream create_llm_client will
+    # forward any non-framework keys in `api` to extra_params, which the
+    # OpenAI SDK will reject for unknown kwargs. We use extra_body as the
+    # escape hatch so MiniMax-M3's thinking parameter is accepted.
+    extra_body: dict = {}
+    if per_agent_thinking:
+        # Default for MiniMax: high on researcher/manager, low elsewhere.
+        # The chat() patch will pick the right effort per call_name.
+        extra_body["thinking"] = {
+            "type": "enabled",
+            "effort": per_agent_thinking.get("default", "low"),
+            "_per_agent": per_agent_thinking,    # marker picked up by chat patch
+        }
+    elif thinking_effort:
+        extra_body["thinking"] = {"type": "enabled", "effort": thinking_effort}
+
+    cfg = {
+        "experiment_name": experiment_name,
+        "api": {
+            "provider": provider,
+            "base_url": base_url,
+            "api_key": api_key,
+            "model": model,
+            "temperature": temperature,
+            "top_p": top_p,
+            "max_tokens": max_tokens,
+            "seed": 42,
+            "timeout": 300,
+            "retry_times": 3,
+            "retry_delay": 5,
+        },
+        "logging": {
+            "level": "INFO",
+            "console": True,
+            "wandb": {"enabled": False, "offline": False, "project": "asi-evolve", "entity": ""},
+        },
+        "pipeline": {
+            "agents": {"manager": False, "researcher": True, "engineer": True, "analyzer": True},
+            "researcher": {
+                "diff_based_evolution": True,
+                "diff_pattern": r"<<<<<<< SEARCH\n(.*?)=======\n(.*?)>>>>>>> REPLACE",
+                "max_code_length": 10000,
+            },
+            "max_retries": {"researcher": 3, "engineer": 2, "analyzer": 2},
+            "engineer_timeout": 1800,
+            "parallel": {"num_workers": 1},
+            "sample_n": sample_n,
+            "judge": {"enabled": False, "ratio": 0.2},
+        },
+        "cognition": {
+            "storage_dir": "cognition_data",
+            "embedding": {"model": "sentence-transformers/all-MiniLM-L6-v2", "dimension": 384},
+            "faiss": {"index_type": "IP"},
+            "retrieval": {"top_k": 3, "score_threshold": 0.3},
+            "web_search": {"enabled": False},
+        },
+        "database": {
+            "storage_dir": "database_data",
+            "max_size": None,
+            "embedding": {"model": "sentence-transformers/all-MiniLM-L6-v2", "dimension": 384},
+            "sampling": {
+                "algorithm": "island",
+                "ucb1_c": 1.414,
+                "island": {
+                    "num_islands": 5,
+                    "migration_interval": 10,
+                    "migration_rate": 0.1,
+                    "exploration_ratio": 0.2,
+                    "exploitation_ratio": 0.3,
+                },
+            },
+            "faiss": {"index_type": "IP"},
+        },
+    }
+
+    # Per-agent thinking-effort: put the extra_body in cfg["api"] so it
+    # flows through to the OpenAI SDK as an extra request-body field.
+    # The OpenAI SDK's `extra_body` kwarg passes through unknown keys
+    # without validation, which is exactly what MiniMax-M3 needs.
+    if extra_body:
+        cfg["api"]["extra_body"] = extra_body
+
+    return cfg
+
+
+# ===========================================================================
+# Stop conditions
+# ===========================================================================
+
+@dataclass
+class StopConfig:
+    """User-supplied stop conditions."""
+    max_rounds: int = 50
+    max_hours: float | None = None
+    plateau_k: int | None = None       # stop if best hasn't improved in K rounds
+    threshold: float | None = None     # stop if any candidate >= threshold
+
+
+@dataclass
+class StopState:
+    """Internal state for the stop-condition checker."""
+    best_score: float = -float("inf")
+    rounds_since_improvement: int = 0
+    start_time: float = field(default_factory=time.time)
+
+
+@dataclass
+class StopReason:
+    """What triggered the stop."""
+    reason: str           # "max_rounds" | "max_hours" | "plateau" | "threshold"
+    detail: str           # human-readable
+
+    def __str__(self) -> str:
+        return f"{self.reason}: {self.detail}"
+
+
+def check_stop(stop_cfg: StopConfig, state: StopState, current_round: int) -> Optional[StopReason]:
+    """Return a StopReason if the loop should stop, else None.
+
+    Composite semantics: first-of {plateau, threshold, max-hours, max-rounds}.
+    """
+    # Threshold first — most decisive
+    if stop_cfg.threshold is not None and state.best_score >= stop_cfg.threshold:
+        return StopReason("threshold", f"score {state.best_score:.4f} reached threshold {stop_cfg.threshold}")
+
+    # Plateau
+    if stop_cfg.plateau_k is not None and state.rounds_since_improvement >= stop_cfg.plateau_k:
+        return StopReason(
+            "plateau",
+            f"best score {state.best_score:.4f} hasn't improved in {state.rounds_since_improvement} rounds",
+        )
+
+    # Wall-clock
+    if stop_cfg.max_hours is not None:
+        elapsed_h = (time.time() - state.start_time) / 3600.0
+        if elapsed_h >= stop_cfg.max_hours:
+            return StopReason(
+                "max_hours",
+                f"elapsed {elapsed_h:.2f}h >= budget {stop_cfg.max_hours}h",
+            )
+
+    # Round budget
+    if current_round >= stop_cfg.max_rounds:
+        return StopReason(
+            "max_rounds",
+            f"completed {current_round} of {stop_cfg.max_rounds} rounds",
+        )
+
+    return None
+
+
+# ===========================================================================
+# Eval-signal check
+# ===========================================================================
+
+@dataclass
+class EvalSignalReport:
+    """Result of a quick sanity check on the user's evaluator."""
+    ok: bool
+    constant_output: bool
+    tiny_range: bool
+    high_variance: bool
+    all_nan: bool
+    warning_message: str = ""
+
+    def __str__(self) -> str:
+        if self.ok:
+            return "evaluator signal looks healthy"
+        return f"WARNING: weak evaluator signal — {self.warning_message}"
+
+
+def eval_signal_check(scores: list[float]) -> EvalSignalReport:
+    """Inspect a handful of evaluation results and flag weak signals.
+
+    Cheap heuristic — runs after the first 5-10 evaluations. Doesn't abort
+    the run, just warns. A weak evaluator means the evolutionary loop will
+    drift on noise rather than real signal.
+    """
+    if not scores:
+        return EvalSignalReport(ok=True, constant_output=False, tiny_range=False, high_variance=False, all_nan=False)
+
+    clean = [s for s in scores if s is not None and not (isinstance(s, float) and s != s)]
+    if not clean:
+        return EvalSignalReport(
+            ok=False, constant_output=False, tiny_range=False,
+            high_variance=False, all_nan=True,
+            warning_message="evaluator returned NaN for every candidate — check eval.sh",
+        )
+
+    if len(set(clean)) == 1:
+        return EvalSignalReport(
+            ok=False, constant_output=True, tiny_range=True,
+            high_variance=False, all_nan=False,
+            warning_message=f"evaluator returned the same score ({clean[0]}) for every candidate — no signal",
+        )
+
+    rng = max(clean) - min(clean)
+    if rng < 0.05:
+        return EvalSignalReport(
+            ok=False, constant_output=False, tiny_range=True,
+            high_variance=False, all_nan=False,
+            warning_message=f"score range is {rng:.4f} (<0.05) — too tight to differentiate candidates",
+        )
+
+    mean = sum(clean) / len(clean)
+    var = sum((x - mean) ** 2 for x in clean) / len(clean)
+    std = var ** 0.5
+    if std > abs(mean):
+        return EvalSignalReport(
+            ok=False, constant_output=False, tiny_range=False,
+            high_variance=True, all_nan=False,
+            warning_message=f"score std ({std:.3f}) > mean ({mean:.3f}) — signal-to-noise is poor",
+        )
+
+    return EvalSignalReport(ok=True, constant_output=False, tiny_range=False, high_variance=False, all_nan=False)
+
+
+# ===========================================================================
+# The Runner
+# ===========================================================================
+
+@dataclass
+class RunOptions:
+    """All the knobs a user can turn when running asi-evolve."""
+    # Required
+    name: str
+    problem: Path
+    initial_program: Path
+    evaluator: Path
+    eval_script: Optional[Path] = None
+    cognition: Optional[Path] = None
+
+    # Provider config
+    provider: str = "minimax"
+    base_url: str = "https://api.minimax.io/v1"
+    api_key: str = ""
+    model: str = "MiniMax-M3"
+    temperature: float = 0.0
+    top_p: float = 0.8
+    max_tokens: int = 16384
+    thinking_effort: Optional[str] = None
+    per_agent_thinking: Optional[dict[str, str]] = None
+
+    # Loop config
+    max_rounds: int = 50
+    sample_n: int = 3
+    max_hours: Optional[float] = None
+    plateau_k: Optional[int] = None
+    threshold: Optional[float] = None
+
+    # Output
+    output_dir: Optional[Path] = None       # if None, uses default runs/<name>-<ts>/
+
+    # Run hooks (callbacks for the dashboard or external observers)
+    on_round: Optional[Callable[[int, dict], None]] = None
+    on_stop: Optional[Callable[[StopReason], None]] = None
+
+
+class Runner:
+    """The orchestrator. Wraps the vendored Pipeline with our extras."""
+
+    def __init__(self, options: RunOptions):
+        self.opts = options
+        self._stop_requested = False
+
+    def request_stop(self) -> None:
+        """Set the soft-stop flag. The current round will finish, then the loop exits."""
+        self._stop_requested = True
+
+    def run(self) -> StopReason:
+        """Execute the full loop. Returns a StopReason describing why it stopped."""
+        # 1. Resolve provider config
+        detected = detect_provider(self.opts.base_url)
+        if detected != self.opts.provider and self.opts.provider == "minimax":
+            # Trust the user's provider hint; just warn
+            pass
+        pc = provider_config(detected, self.opts.base_url)
+
+        # 2. Resolve output dir
+        if self.opts.output_dir is None:
+            ts = time.strftime("%Y%m%d-%H%M%S")
+            self.opts.output_dir = Path("runs") / f"{self.opts.name}-{ts}"
+        self.opts.output_dir.mkdir(parents=True, exist_ok=True)
+
+        # 3. Build experiment folder under output_dir
+        exp_dir = build_experiment_folder(
+            name=self.opts.name,
+            base_dir=self.opts.output_dir,
+            problem=self.opts.problem,
+            initial_program=self.opts.initial_program,
+            evaluator=self.opts.evaluator,
+            cognition=self.opts.cognition,
+            eval_script=self.opts.eval_script,
+        )
+
+        # 4. Build config + write to experiment dir
+        config = build_config(
+            experiment_name=self.opts.name,
+            provider=self.opts.provider,
+            base_url=self.opts.base_url,
+            api_key=self.opts.api_key,
+            model=self.opts.model,
+            temperature=self.opts.temperature,
+            top_p=self.opts.top_p,
+            max_tokens=self.opts.max_tokens,
+            thinking_effort=self.opts.thinking_effort,
+            per_agent_thinking=self.opts.per_agent_thinking,
+            max_rounds=self.opts.max_rounds,
+            sample_n=self.opts.sample_n,
+        )
+
+        # The vendored Pipeline reads its config from the experiment dir.
+        # We write our config.yaml there and point Pipeline at it.
+        config_path = exp_dir / "config.yaml"
+        import yaml
+        config_path.write_text(yaml.dump(config, default_flow_style=False, sort_keys=False))
+
+        # 5. Build a LLM-content post-processor hook (for MiniMax think blocks)
+        _install_content_preprocessor(detected, self.opts.per_agent_thinking)
+
+        # 6. The vendored Pipeline hardcodes `base_dir = Path(__file__).parent.parent / "experiments"`,
+        #    so it looks for the experiment folder inside the vendored tree. We work
+        #    around this by symlinking our experiment folder into the vendored experiments/
+        #    directory under our run name.
+        vendor_experiments = Path(__file__).parent / "_vendor" / "ASI_Evolve" / "experiments"
+        vendor_experiments.mkdir(parents=True, exist_ok=True)
+        vendor_link = vendor_experiments / self.opts.name
+        if vendor_link.exists() or vendor_link.is_symlink():
+            if vendor_link.is_symlink():
+                vendor_link.unlink()
+            else:
+                shutil.rmtree(vendor_link)
+        vendor_link.symlink_to(exp_dir.resolve())
+
+        # 7. Construct the vendored Pipeline
+        pipeline = Pipeline(
+            config_path=str(config_path),
+            experiment_name=self.opts.name,
+        )
+
+        # 7. Stop-condition state
+        stop_cfg = StopConfig(
+            max_rounds=self.opts.max_rounds,
+            max_hours=self.opts.max_hours,
+            plateau_k=self.opts.plateau_k,
+            threshold=self.opts.threshold,
+        )
+        state = StopState()
+
+        # 8. Install signal handler so Ctrl-C requests a soft stop
+        original_handler = signal.getsignal(signal.SIGINT)
+        def _on_sigint(sig, frame):
+            self.request_stop()
+        signal.signal(signal.SIGINT, _on_sigint)
+        try:
+            # 9. Run the loop in round-sized chunks so we can check stop conditions
+            rounds_done = 0
+            while rounds_done < self.opts.max_rounds:
+                if self._stop_requested:
+                    return StopReason("user_request", "user requested stop (SIGINT)")
+
+                # Run a single round through the upstream pipeline
+                # The Pipeline doesn't expose a "run_one_round" API, so we
+                # drive it round-by-round by setting max_steps and stepping.
+                # For simplicity in v0.1.0, we call the full run() once and
+                # then loop over stats — this matches upstream's behavior.
+                # (Future v0.2: replace with true single-step API.)
+                pipeline.run(
+                    max_steps=self.opts.max_rounds,
+                    eval_script=str(self.opts.eval_script or (exp_dir / "eval.sh")),
+                    sample_n=self.opts.sample_n,
+                )
+
+                rounds_done = self.opts.max_rounds  # upstream runs to completion in one call
+
+                # Update stop state from final stats
+                best = pipeline.get_best_node()
+                if best is not None:
+                    new_best = best.score
+                    if new_best > state.best_score:
+                        state.best_score = new_best
+                        state.rounds_since_improvement = 0
+                    else:
+                        state.rounds_since_improvement += 1
+
+                stop_reason = check_stop(stop_cfg, state, rounds_done)
+                if stop_reason is not None:
+                    if self.opts.on_stop:
+                        self.opts.on_stop(stop_reason)
+                    return stop_reason
+
+            return StopReason("max_rounds", f"completed {rounds_done} rounds")
+        finally:
+            signal.signal(signal.SIGINT, original_handler)
+
+
+# ===========================================================================
+# Content preprocessor hook
+# ===========================================================================
+
+_PREPROCESSOR_INSTALLED = False
+
+def _install_content_preprocessor(provider_family: str, per_agent_thinking=None) -> None:
+    """Patch the vendored LLMClient.chat() to:
+
+    1. Strip <think> blocks before parsing (MiniMax-M3 prepends them).
+    2. Inject per-agent thinking effort via extra_body based on call_name
+       (researcher/manager get high, engineer/analyzer get low by default).
+    """
+    global _PREPROCESSOR_INSTALLED
+    if _PREPROCESSOR_INSTALLED:
+        return
+
+    from asi_evolve._vendor.ASI_Evolve.utils.llm import LLMClient
+
+    original_chat = LLMClient.chat
+
+    def patched_chat(self, *args, **kwargs):
+        # Resolve per-agent thinking effort based on call_name
+        if per_agent_thinking:
+            call_name = kwargs.get("call_name", "")
+            role = None
+            if "researcher" in call_name:
+                role = "researcher"
+            elif "manager" in call_name:
+                role = "manager"
+            elif "engineer" in call_name:
+                role = "engineer"
+            elif "analyzer" in call_name:
+                role = "analyzer"
+
+            if role and role in per_agent_thinking:
+                effort = per_agent_thinking[role]
+                eb = dict(kwargs.get("extra_body") or {})
+                eb["thinking"] = {"type": "enabled", "effort": effort}
+                kwargs["extra_body"] = eb
+
+        response = original_chat(self, *args, **kwargs)
+        if response is None:
+            return response
+        # Strip think blocks from the content
+        if hasattr(response, "content") and response.content:
+            response.content = preprocess_response(response.content, provider_family)
+        return response
+
+    LLMClient.chat = patched_chat
+    _PREPROCESSOR_INSTALLED = True

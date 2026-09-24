@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>asi-evolve — {{ run_id }}</title>
+    <link rel="stylesheet" href="/static/css/dashboard.css">
+</head>
+<body>
+    <header class="topbar">
+        <h1>asi-evolve <span class="run-id">{{ run_id }}</span></h1>
+        <div class="actions">
+            <button id="stop-btn" class="danger">Stop run</button>
+        </div>
+    </header>
+
+    <main class="dashboard">
+        <section class="status card">
+            <h2>Status</h2>
+            <div class="kv-grid">
+                <div><span class="k">Provider</span><span class="v" id="provider">—</span></div>
+                <div><span class="k">Model</span><span class="v" id="model">—</span></div>
+                <div><span class="k">Round</span><span class="v" id="round">—</span></div>
+                <div><span class="k">Max rounds</span><span class="v" id="max-rounds">—</span></div>
+                <div><span class="k">Best score</span><span class="v" id="best-score">—</span></div>
+                <div><span class="k">Last score</span><span class="v" id="last-score">—</span></div>
+                <div><span class="k">Elapsed</span><span class="v" id="elapsed">—</span></div>
+            </div>
+        </section>
+
+        <section class="best card">
+            <h2>Best candidate</h2>
+            <div id="best-content">
+                <p class="muted">No candidates yet — first round in progress.</p>
+            </div>
+        </section>
+
+        <section class="history card">
+            <h2>History</h2>
+            <table id="history-table">
+                <thead>
+                    <tr><th>Round</th><th>Score</th><th>Motivation</th></tr>
+                </thead>
+                <tbody><tr><td colspan="3" class="muted">Waiting for first round...</td></tr></tbody>
+            </table>
+        </section>
+
+        <section class="cognition card">
+            <h2>Cognition store</h2>
+            <div id="cognition-content">
+                <p class="muted">No cognition items loaded yet.</p>
+            </div>
+        </section>
+    </main>
+
+    <script src="/static/js/dashboard.js"></script>
+</body>
+</html>

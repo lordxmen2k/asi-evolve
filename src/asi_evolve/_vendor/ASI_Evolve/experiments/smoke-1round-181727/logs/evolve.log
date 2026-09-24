@@ -1,0 +1,7 @@
+[2026-09-24 18:17:53] [INFO] Starting new experiment: smoke-1round-181727
+[2026-09-24 18:17:53] [INFO] Starting sequential pipeline for 1 steps
+[2026-09-24 18:17:53] [INFO] === Step 1 ===
+[2026-09-24 18:17:53] [ERROR] No task description provided
+[2026-09-24 18:17:53] [WARNING] Step failed, continuing to next step...
+[2026-09-24 18:17:53] [INFO] Pipeline completed
+[2026-09-24 18:17:53] [INFO] Total stats: {'total_tokens': 0, 'prompt_tokens': 0, 'completion_tokens': 0, 'total_calls': 0, 'total_time': 0.0}

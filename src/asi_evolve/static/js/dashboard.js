@@ -1,0 +1,104 @@
+// asi-evolve dashboard polling loop
+const RUN_ID = document.querySelector('.run-id')?.textContent || 'default';
+
+const POLL_INTERVAL_MS = 2000;
+
+async function fetchJSON(path) {
+    try {
+        const r = await fetch(path);
+        if (!r.ok) return null;
+        return await r.json();
+    } catch (e) {
+        console.warn(`fetch failed: ${path}`, e);
+        return null;
+    }
+}
+
+function fmtElapsed(seconds) {
+    if (seconds == null) return '—';
+    const s = Math.floor(seconds);
+    const m = Math.floor(s / 60);
+    const h = Math.floor(m / 60);
+    if (h > 0) return `${h}h ${m % 60}m ${s % 60}s`;
+    if (m > 0) return `${m}m ${s % 60}s`;
+    return `${s}s`;
+}
+
+function fmtScore(s) {
+    if (s == null) return '—';
+    return s.toFixed(4);
+}
+
+function escapeHtml(s) {
+    return (s || '').replace(/[&<>"']/g, c => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+    }[c]));
+}
+
+async function updateStatus() {
+    const s = await fetchJSON(`/api/run/${RUN_ID}/status`);
+    if (!s) return;
+    document.getElementById('provider').textContent = s.provider || '—';
+    document.getElementById('model').textContent = s.model || '—';
+    document.getElementById('round').textContent = s.round || '—';
+    document.getElementById('max-rounds').textContent = s.max_rounds || '—';
+    document.getElementById('best-score').textContent = fmtScore(s.best_score);
+    document.getElementById('last-score').textContent = fmtScore(s.last_score);
+    document.getElementById('elapsed').textContent = fmtElapsed(s.elapsed_seconds);
+
+    if (s.stop_requested) {
+        const btn = document.getElementById('stop-btn');
+        btn.textContent = 'Stopping...';
+        btn.disabled = true;
+    }
+}
+
+async function updateBest() {
+    const b = await fetchJSON(`/api/run/${RUN_ID}/best`);
+    if (!b || !b.candidates || b.candidates.length === 0) return;
+    const c = b.candidates[0];
+    const el = document.getElementById('best-content');
+    el.innerHTML = `
+        <div class="motivation">${escapeHtml(c.motivation || '(no motivation)')}</div>
+        <pre>${escapeHtml(c.code || '(no code)')}</pre>
+    `;
+}
+
+async function updateHistory() {
+    const h = await fetchJSON(`/api/run/${RUN_ID}/history`);
+    if (!h || !h.history || h.history.length === 0) return;
+    const tbody = document.querySelector('#history-table tbody');
+    tbody.innerHTML = h.history.map(row => {
+        const meta = row.metadata || {};
+        const score = meta.score != null ? meta.score.toFixed(4) : '—';
+        const motivation = (meta.motivation || '').slice(0, 120);
+        return `<tr>
+            <td>${row.round}</td>
+            <td class="score">${score}</td>
+            <td>${escapeHtml(motivation)}</td>
+        </tr>`;
+    }).join('');
+}
+
+async function updateCognition() {
+    const c = await fetchJSON(`/api/run/${RUN_ID}/cognition`);
+    if (!c || !c.items || c.items.length === 0) return;
+    const el = document.getElementById('cognition-content');
+    el.innerHTML = `<p class="muted">${c.count} cognition items loaded.</p>
+        <details><summary>Show content</summary>
+        <pre>${escapeHtml(JSON.stringify(c.items[0], null, 2))}</pre>
+        </details>`;
+}
+
+document.getElementById('stop-btn').addEventListener('click', async () => {
+    if (!confirm('Stop this run? The current round will complete first.')) return;
+    await fetch(`/api/run/${RUN_ID}/stop`);
+});
+
+// Initial fetch + polling loop
+async function tick() {
+    await Promise.all([updateStatus(), updateBest(), updateHistory(), updateCognition()]);
+}
+
+tick();
+setInterval(tick, POLL_INTERVAL_MS);
