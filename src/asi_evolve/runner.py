@@ -648,135 +648,103 @@ class Runner:
         # Cache the LLMClient reference for the loop below.
         pipeline_llm = getattr(pipeline, "llm", None)
 
-        # 8. Install signal handler so Ctrl-C actually stops the run.
-        # Without this, Ctrl-C during a 90s LLM call would sit and wait for
-        # the call to finish before the soft-stop flag is checked. We do two
-        # things:
-        #   (a) set _stop_requested so the round-loop exits cleanly,
-        #   (b) print a message so the user knows we received the signal.
-        # Second Ctrl-C escalates to os._exit(130) (128 + SIGINT=2) so a
-        # stuck LLM call gets killed immediately. KeyboardInterrupt from a
-        # signal handler CANNOT interrupt a C-level httpx socket read on
-        # Windows + Git Bash — the signal won't be delivered until the call
-        # returns. os._exit() bypasses Python's interpreter entirely and
-        # terminates the process, which is the only reliable way out of a
-        # blocked syscall on Windows.
-        original_handler = signal.getsignal(signal.SIGINT)
-        sigint_count = [0]  # mutable cell for closure
+        # 8. Signal handling is installed by run_with_interrupt() at the
+        # CLI entry point — it runs this method in a daemon thread and
+        # installs the SIGINT handler on the main thread. We CANNOT call
+        # signal.signal() here because we're not always running on the
+        # main thread (when called via run_with_interrupt), and Python
+        # raises ValueError("signal only works in main thread") if a
+        # non-main thread tries to install a signal handler. Callers
+        # that invoke runner.run() directly (without run_with_interrupt)
+        # get the default SIGINT behavior (KeyboardInterrupt on the next
+        # bytecode boundary, which won't interrupt blocked C-level
+        # syscalls — but that's their problem).
+        # 9. Run the loop one round at a time so we can check stop conditions
+        # between rounds (and react to soft-stops / circuit-breaker).
+        # Upstream's Pipeline.run() takes max_steps — we pass 1 and loop.
+        rounds_done = 0
+        while rounds_done < self.opts.max_rounds:
+            if self._stop_requested:
+                return StopReason("user_request", "user requested stop (SIGINT)")
 
-        def _on_sigint(sig, frame):
-            sigint_count[0] += 1
-            self._stop_requested = True
-            if sigint_count[0] == 1:
+            # Track whether this round actually produced a successful step.
+            # The Pipeline doesn't raise on step failures (it logs "Step
+            # failed, continuing"), so we compare pipeline.step counts.
+            step_before = getattr(pipeline, "step", 0)
+            try:
+                pipeline.run(
+                    max_steps=1,
+                    eval_script=str(abs_eval_script or (exp_dir / "eval.sh")),
+                    sample_n=self.opts.sample_n,
+                )
+            except CircuitBreakerTripped as cb_exc:
+                # Connection-failure circuit breaker tripped — exit
+                # immediately with a clean StopReason instead of waiting
+                # for the loop boundary.
+                return StopReason(
+                    "connection_failures",
+                    str(cb_exc),
+                )
+            except Exception as step_exc:
                 print(
-                    "\n[asi-evolve] Ctrl-C received — finishing current step "
-                    "and stopping cleanly. Press Ctrl-C again to kill immediately.",
+                    f"[asi-evolve] step {step_before + 1} raised: "
+                    f"{type(step_exc).__name__}: {step_exc}",
                     file=sys.stderr,
                     flush=True,
                 )
-            else:
-                print(
-                    "\n[asi-evolve] Second Ctrl-C — hard kill (exit 130).",
-                    file=sys.stderr,
-                    flush=True,
+
+            step_after = getattr(pipeline, "step", step_before)
+            if step_after > step_before:
+                rounds_done += 1
+
+            # Check the connection-failure circuit breaker FIRST — it can
+            # fire mid-run via the LLMClient's failure handler.
+            if (
+                pipeline_llm is not None
+                and pipeline_llm.consecutive_connection_failures >= max_failures
+            ):
+                return StopReason(
+                    "connection_failures",
+                    f"{max_failures} consecutive API connection failures",
                 )
-                # Force-terminate the process. Bypasses all Python-level
-                # cleanup (atexit handlers, finally blocks, etc.) but is
-                # the only way to escape a blocked C-level syscall on
-                # Windows + Git Bash. Exit code 130 = 128 + SIGINT(2), the
-                # standard convention for "interrupted by Ctrl-C".
-                import os as _os
-                _os._exit(130)
 
-        signal.signal(signal.SIGINT, _on_sigint)
-        try:
-            # 9. Run the loop one round at a time so we can check stop conditions
-            # between rounds (and react to soft-stops / circuit-breaker).
-            # Upstream's Pipeline.run() takes max_steps — we pass 1 and loop.
-            rounds_done = 0
-            while rounds_done < self.opts.max_rounds:
-                if self._stop_requested:
-                    return StopReason("user_request", "user requested stop (SIGINT)")
-
-                # Track whether this round actually produced a successful step.
-                # The Pipeline doesn't raise on step failures (it logs "Step
-                # failed, continuing"), so we compare pipeline.step counts.
-                step_before = getattr(pipeline, "step", 0)
-                try:
-                    pipeline.run(
-                        max_steps=1,
-                        eval_script=str(abs_eval_script or (exp_dir / "eval.sh")),
-                        sample_n=self.opts.sample_n,
-                    )
-                except CircuitBreakerTripped as cb_exc:
-                    # Connection-failure circuit breaker tripped — exit
-                    # immediately with a clean StopReason instead of waiting
-                    # for the loop boundary.
-                    return StopReason(
-                        "connection_failures",
-                        str(cb_exc),
-                    )
-                except Exception as step_exc:
-                    print(
-                        f"[asi-evolve] step {step_before + 1} raised: "
-                        f"{type(step_exc).__name__}: {step_exc}",
-                        file=sys.stderr,
-                        flush=True,
-                    )
-
-                step_after = getattr(pipeline, "step", step_before)
-                if step_after > step_before:
-                    rounds_done += 1
-
-                # Check the connection-failure circuit breaker FIRST — it can
-                # fire mid-run via the LLMClient's failure handler.
-                if (
-                    pipeline_llm is not None
-                    and pipeline_llm.consecutive_connection_failures >= max_failures
-                ):
-                    return StopReason(
-                        "connection_failures",
-                        f"{max_failures} consecutive API connection failures",
-                    )
-
-                # Update stop state
-                best = pipeline.get_best_node()
-                if best is not None:
-                    new_best = best.score
-                    if new_best > state.best_score:
-                        state.best_score = new_best
-                        state.rounds_since_improvement = 0
-                    else:
-                        # v0.1.4: a step that didn't improve the best also
-                        # counts as a plateau tick — including steps that
-                        # raised and steps where pipeline.step didn't advance.
-                        state.rounds_since_improvement += 1
-
-                # v0.1.4: also tick the plateau on round_failed steps where
-                # the pipeline didn't even produce a node.
-                if step_after == step_before:
+            # Update stop state
+            best = pipeline.get_best_node()
+            if best is not None:
+                new_best = best.score
+                if new_best > state.best_score:
+                    state.best_score = new_best
+                    state.rounds_since_improvement = 0
+                else:
+                    # v0.1.4: a step that didn't improve the best also
+                    # counts as a plateau tick — including steps that
+                    # raised and steps where pipeline.step didn't advance.
                     state.rounds_since_improvement += 1
 
-                if self.opts.on_round:
-                    self.opts.on_round(rounds_done, {
-                        "best": state.best_score,
-                        "rounds_since_improvement": state.rounds_since_improvement,
-                        "consecutive_connection_failures": (
-                            pipeline_llm.consecutive_connection_failures
-                            if pipeline_llm is not None
-                            else 0
-                        ),
-                    })
+            # v0.1.4: also tick the plateau on round_failed steps where
+            # the pipeline didn't even produce a node.
+            if step_after == step_before:
+                state.rounds_since_improvement += 1
 
-                stop_reason = check_stop(stop_cfg, state, rounds_done)
-                if stop_reason is not None:
-                    if self.opts.on_stop:
-                        self.opts.on_stop(stop_reason)
-                    return stop_reason
+            if self.opts.on_round:
+                self.opts.on_round(rounds_done, {
+                    "best": state.best_score,
+                    "rounds_since_improvement": state.rounds_since_improvement,
+                    "consecutive_connection_failures": (
+                        pipeline_llm.consecutive_connection_failures
+                        if pipeline_llm is not None
+                        else 0
+                    ),
+                })
 
-            return StopReason("max_rounds", f"completed {rounds_done} rounds")
-        finally:
-            signal.signal(signal.SIGINT, original_handler)
+            stop_reason = check_stop(stop_cfg, state, rounds_done)
+            if stop_reason is not None:
+                if self.opts.on_stop:
+                    self.opts.on_stop(stop_reason)
+                return stop_reason
+
+        return StopReason("max_rounds", f"completed {rounds_done} rounds")
+        # No finally needed — signal handler is owned by run_with_interrupt()
 
 
 # ===========================================================================
