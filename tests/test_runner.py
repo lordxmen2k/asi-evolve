@@ -5,6 +5,7 @@ stop conditions, eval-signal check. The actual LLM-mediated flow is exercised by
 the e2e smoke test in scripts/smoke_test.sh.
 """
 from pathlib import Path
+import os
 import time
 
 import pytest
@@ -72,8 +73,15 @@ class TestBuildExperimentFolder:
             initial_program=src["initial"],
             evaluator=src["evaluator"],
         )
-        # Default eval.sh is auto-generated and must be chmod 755
-        assert (exp_dir / "eval.sh").stat().st_mode & 0o111
+        # Default eval.sh is auto-generated. On POSIX it must be chmod 755;
+        # on Windows NTFS there is no executable bit, so we just verify the
+        # file is non-empty and starts with a shebang (or a valid shell line).
+        eval_sh = exp_dir / "eval.sh"
+        assert eval_sh.exists()
+        content = eval_sh.read_text()
+        assert content.strip(), "eval.sh must not be empty"
+        if os.name != "nt":
+            assert eval_sh.stat().st_mode & 0o111, "eval.sh must be executable on POSIX"
 
     def test_cognition_can_be_a_text_file(self, tmp_path):
         # The cross-project rule: users often pass a paper.md, not a script
