@@ -1,6 +1,7 @@
 """Engineer agent implementation."""
 
 import json
+import os
 import subprocess
 import time
 from pathlib import Path
@@ -116,6 +117,18 @@ class Engineer(BaseAgent):
         """Run the benchmark evaluator with timeout handling."""
         process = None
         try:
+            # On Windows + Git Bash (MSYS), a path like
+            # `C:\Users\foo\eval.sh` is silently mangled to `CUsersfooeval.sh`
+            # because MSYS strips drive-letter colons. Convert it to a true
+            # POSIX path (`/c/Users/foo/eval.sh`) via `cygpath -u` first.
+            # Git Bash ships `cygpath` so this is portable.
+            if os.name == "nt":
+                import shutil
+                if shutil.which("cygpath"):
+                    script_path = subprocess.check_output(
+                        ["cygpath", "-u", script_path], text=True
+                    ).strip()
+
             process = subprocess.Popen(
                 ["bash", script_path],
                 cwd=cwd,

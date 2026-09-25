@@ -5,6 +5,18 @@ All notable changes to `asi-evolve` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] — 2026-09-25
+
+### Fixed
+
+- **Windows + Git Bash path mangling.** When invoking `bash eval.sh` from a
+  per-step cwd, MSYS would strip the drive-letter colon from Windows paths
+  (`C:\Users\foo\eval.sh` → `CUsersfooeval.sh`), making the script
+  unfindable. Now: on `os.name == "nt"`, run `cygpath -u` to convert the
+  script path to a true POSIX form (`/c/Users/foo/eval.sh`) before passing
+  to bash. Git Bash ships `cygpath` so this is portable. Adds 1 dep-free
+  import and 9 lines to the vendored `engineer.py`.
+
 ## [0.1.0] — 2026-09-24
 
 ### Added
