@@ -129,6 +129,14 @@ Examples:
         type=int, default=32768,
         help="Max tokens per response. Default 32768 (covers thinking+answer).",
     )
+    parser.add_argument(
+        "--request-timeout",
+        type=int, default=120,
+        help="Per-call read timeout (seconds). Default 120. Lower for "
+             "fast-fail when the API hangs; raise (e.g. 240) for "
+             "provider paths where long-thinking calls genuinely take "
+             "120-180s.",
+    )
 
     # --- MiniMax thinking effort ---
     parser.add_argument(
@@ -287,6 +295,25 @@ Examples:
             "analyzer": "low",
         }
 
+    # Warn if the user explicitly set --thinking-effort on a non-MiniMax provider.
+    # MiniMax-M3's reasoning_effort / thinking.budget_tokens params are silently
+    # accepted by other providers (we verified via probe) but have NO EFFECT on
+    # most of them (OpenAI, Anthropic, Google, etc.). Only Anthropic actually
+    # honors thinking.budget_tokens as documented.
+    if args.thinking_effort is not None:
+        from asi_evolve.providers import _DEFAULTS, provider_config
+        try:
+            pc = provider_config(args.provider, args.base_url)
+        except Exception:
+            pc = None
+        if args.provider != "minimax" and pc and not pc.supports_thinking:
+            print(
+                f"[asi-evolve] NOTE: --thinking-effort={args.thinking_effort} has no "
+                f"effect on provider={args.provider}; this flag only does something on "
+                f"MiniMax-M3 and Anthropic. Drop the flag on other providers to silence this message.",
+                file=sys.stderr, flush=True,
+            )
+
     # Name fallback
     if args.name is None:
         import time
@@ -341,6 +368,7 @@ Examples:
         output_dir=args.output,
         inter_call_delay_seconds=args.inter_call_delay,
         max_consecutive_connection_failures=args.max_consecutive_connection_failures,
+        request_timeout=args.request_timeout,
     )
 
     runner = Runner(options)

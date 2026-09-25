@@ -63,8 +63,12 @@ class LLMClient:
         base_url: str = "https://api.openai.com/v1",
         model: str = "gpt-4",
         timeout: int = 120,
+        connect_timeout: float = 5.0,
+        write_timeout: float = 10.0,
+        read_timeout: float = 120.0,
         retry_times: int = 3,
         retry_delay: int = 5,
+        max_retries: int = 2,
         **extra_params,
     ):
         """
@@ -84,31 +88,81 @@ class LLMClient:
         self.extra_params = extra_params
 
         # v0.1.4 patch: pass a custom httpx client that disables connection
-        # keepalive. The default OpenAI SDK client pools connections and
-        # reuses them across calls. On Windows + long-running sessions
-        # this can wedge: a TCP connection goes half-open (firewall idle
-        # timeout, VPN reconnect, sleep/wake), the kernel thinks it's
+        # keepalive AND sets explicit per-phase timeouts.
+        #
+        # Keepalive (max_keepalive_connections=0): the default OpenAI SDK
+        # client pools connections and reuses them across calls. On Windows
+        # + long-running sessions a connection can go half-open (firewall
+        # idle timeout, VPN reconnect, sleep/wake), the kernel thinks it's
         # alive, httpx tries to read on it, and the read blocks forever
         # because no FIN/RST ever arrives. Setting max_keepalive_connections=0
         # forces every request to open a fresh TCP connection — slower
         # (~30ms handshake per call) but no wedged sockets. The user's
         # ollama run hung in [Analyzer] for 5+ minutes because of this;
         # ollama itself was fine (curl worked instantly).
+        #
+        # Per-phase timeouts (connect/read/write/pool): the OpenAI SDK
+        # default OpenAI() timeout is a single int that applies to every
+        # phase. That means a 60s timeout gives you 60s for the TLS
+        # handshake AND 60s for the response — too tight for long-thinking
+        # calls (MiniMax-M3 takes 19s for a real probe prompt; we need
+        # headroom for 60-180s legit calls). We split it:
+        #   connect=5s — fails fast if the host is unreachable
+        #   read=120s — covers normal + long-thinking calls
+        #   write=10s — generous; we don't send much
+        #   pool=10s — generous; we don't pool connections
+        # If a call exceeds read=120s, the wrapper should give up and
+        # treat it as a connection failure (it'll trip the circuit
+        # breaker). For MiniMax calls that genuinely take 180s, pass
+        # --request-timeout=240 (CLI option below).
         try:
             import httpx as _httpx
-            self.client = OpenAI(
-                api_key=api_key,
-                base_url=base_url,
-                timeout=timeout,
-                http_client=_httpx.Client(
+            from openai import DefaultHttpxClient
+            # DefaultHttpxClient wraps a Config so we can override the
+            # Timeout split. Falls back gracefully if openai SDK < 1.50.
+            try:
+                self.client = OpenAI(
+                    api_key=api_key,
+                    base_url=base_url,
                     timeout=timeout,
-                    limits=_httpx.Limits(
-                        max_connections=8,
-                        max_keepalive_connections=0,
-                        keepalive_expiry=0,
+                    max_retries=max_retries,
+                    http_client=DefaultHttpxClient(
+                        timeout=_httpx.Timeout(
+                            connect=connect_timeout,
+                            read=read_timeout,
+                            write=write_timeout,
+                            pool=write_timeout,
+                        ),
+                        limits=_httpx.Limits(
+                            max_connections=8,
+                            max_keepalive_connections=0,
+                            keepalive_expiry=0,
+                        ),
                     ),
-                ),
-            )
+                )
+            except (ImportError, AttributeError, TypeError):
+                # OpenAI SDK too old for DefaultHttpxClient — fall back
+                # to plain httpx.Client (works on every SDK version since
+                # openai>=1.0).
+                self.client = OpenAI(
+                    api_key=api_key,
+                    base_url=base_url,
+                    timeout=timeout,
+                    max_retries=max_retries,
+                    http_client=_httpx.Client(
+                        timeout=_httpx.Timeout(
+                            connect=connect_timeout,
+                            read=read_timeout,
+                            write=write_timeout,
+                            pool=write_timeout,
+                        ),
+                        limits=_httpx.Limits(
+                            max_connections=8,
+                            max_keepalive_connections=0,
+                            keepalive_expiry=0,
+                        ),
+                    ),
+                )
         except ImportError:
             # httpx not available — fall back to defaults. User will
             # hit the wedged-socket bug on long runs, but at least
@@ -117,6 +171,7 @@ class LLMClient:
                 api_key=api_key,
                 base_url=base_url,
                 timeout=timeout,
+                max_retries=max_retries,
             )
 
         self.logger = get_logger()

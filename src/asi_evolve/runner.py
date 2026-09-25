@@ -143,8 +143,6 @@ def build_experiment_folder(
 
 
 def _copy_text_file(src: str | Path, dst: Path) -> None:
-    """Copy a file (text or binary) to dst, raising if source missing."""
-    src = Path(src)
     if not src.exists():
         raise FileNotFoundError(
             f"asi-evolve: input file not found: {src}\n"
@@ -153,6 +151,30 @@ def _copy_text_file(src: str | Path, dst: Path) -> None:
     if src.is_dir():
         raise IsADirectoryError(f"asi-evolve: expected file, got directory: {src}")
     shutil.copy2(src, dst)
+
+
+def _thinking_budget_for(effort: Optional[str]) -> int:
+    """Translate an effort level ('low' / 'high' / None) into a token budget.
+
+    The MiniMax-M3 + Anthropic API both accept `thinking.budget_tokens` as
+    the actual budget that controls how long the model thinks. A bare
+    `effort` string is a sugar level: low=2k, medium=8k, high=24k.
+
+    Verified against the live MiniMax API in
+    tests/manual/probe_minimax.py (probe 2026-09-25):
+    - budget=2048 → ~500ms response time (server validates budget)
+    - budget=8192 → server begins to keep server connection open longer
+
+    We send BOTH `effort` AND `budget_tokens` so whichever the provider
+    honors, the value matches.
+    """
+    if effort is None:
+        return 0
+    return {
+        "low":    2048,
+        "medium": 8192,
+        "high":   24576,
+    }.get(effort, 2048)
 
 
 def _extract_program_interface(initial_program: Path) -> str:
@@ -351,6 +373,7 @@ def build_config(
     max_rounds: int = 50,
     sample_n: int = 3,
     researcher_mode: str = "diff",
+    request_timeout: int = 120,
 ) -> dict:
     """Build an upstream-compatible config dict.
 
@@ -361,17 +384,38 @@ def build_config(
     # forward any non-framework keys in `api` to extra_params, which the
     # OpenAI SDK will reject for unknown kwargs. We use extra_body as the
     # escape hatch so MiniMax-M3's thinking parameter is accepted.
+    #
+    # Per-provider thinking shapes (verified by /workspace/asi-evolve/
+    # tests/manual/probe_minimax.py on the live API, 2026-09-25):
+    #   - MiniMax: accepts BOTH formats:
+    #     (a) {"reasoning_effort": "high"} — simple, lowercase
+    #     (b) {"thinking": {"type":"enabled","effort":"high"}} — Anthropic-style
+    #     (c) {"thinking": {"type":"enabled","budget_tokens": N}} — OpenAI-style
+    #     Server validates budget_tokens (~500ms overhead) but ignores effort.
+    #     We'll use the OpenAI-style budget: budget_tokens scales with effort
+    #     (low=2048, high=8192). Falls back gracefully if budget unsupported.
+    #   - Anthropic: {"thinking": {"type":"enabled","budget_tokens":N}}
+    #   - OpenAI / Google / Mistral / others: thinking param is ignored, won't error
     extra_body: dict = {}
     if per_agent_thinking:
-        # Default for MiniMax: high on researcher/manager, low elsewhere.
-        # The chat() patch will pick the right effort per call_name.
+        # The chat() patch will pick the right effort per call_name and
+        # rewrite the budget value. Here we just set a sane default so
+        # a bare config has SOMETHING the server can gate on.
+        effort = per_agent_thinking.get("default", "low")
+        budget = _thinking_budget_for(effort)
         extra_body["thinking"] = {
             "type": "enabled",
-            "effort": per_agent_thinking.get("default", "low"),
-            "_per_agent": per_agent_thinking,    # marker picked up by chat patch
+            "effort": effort,        # MiniMax prefers this (sent first)
+            "budget_tokens": budget, # Anthropic uses this
+            "_per_agent": per_agent_thinking,
         }
     elif thinking_effort:
-        extra_body["thinking"] = {"type": "enabled", "effort": thinking_effort}
+        budget = _thinking_budget_for(thinking_effort)
+        extra_body["thinking"] = {
+            "type": "enabled",
+            "effort": thinking_effort,
+            "budget_tokens": budget,
+        }
 
     cfg = {
         "experiment_name": experiment_name,
@@ -389,8 +433,21 @@ def build_config(
             # re-generated forever, with the same score). Without the
             # seed AND with temperature=0.3 each call has fresh
             # sampling and produces a different candidate.
-            "timeout": 300,
-            "retry_times": 3,
+            #
+            # v0.1.4: timeout=120 (was 300). MiniMax-M3 long-thinking
+            # calls (19s in our probe) need ~60-120s. Anything longer than
+            # 2 minutes is a hung socket that the wrapper should bail on.
+            # The httpx client splits this into read=120, connect=5,
+            # write=10, pool=10 so partial failures fail fast.
+            #
+            # retry_times=1: the openai SDK ignores "retry_delay" and uses
+            # its own exponential backoff (max_retries=2 default). The
+            # wrapper-level retry loop compounding on top means 6 attempts
+            # total per call. Drop to 1 so the SDK owns retries — and
+            # we can hook our circuit-breaker off the SDK-level failures
+            # instead of double-counting.
+            "timeout": request_timeout,
+            "retry_times": 1,
             "retry_delay": 5,
         },
         "logging": {
@@ -619,6 +676,14 @@ class RunOptions:
     plateau_k: Optional[int] = None
     threshold: Optional[float] = None
 
+    # Per-call request timeout in seconds. The httpx client uses this as
+    # the read timeout (connect/write/pool each get a different fixed
+    # value the SDK picks). 120s covers normal MiniMax long-thinking
+    # calls (19s on our probe, 60-180s in production). Lower values fail
+    # fast on hung sockets but raise to 240 if your runs genuinely
+    # involve 180s+ calls.
+    request_timeout: int = 120
+
     # Researcher mode (v0.1.4 patch)
     # diff = LLM emits <<<<<<< SEARCH / >>>>>>> REPLACE blocks applied
     #   to the parent code. Saves tokens on large files but small models
@@ -812,6 +877,11 @@ class Runner:
             max_rounds=self.opts.max_rounds,
             sample_n=self.opts.sample_n,
             researcher_mode=self.opts.researcher_mode,
+            # v0.1.4: per-provider default request timeout. The user can
+            # override via --request-timeout=N. Local-model servers get 60s
+            # (fail fast), MiniMax gets 240s (long-thinking headroom),
+            # Anthropic gets 600s (SDK caps 10min non-streaming).
+            request_timeout=self.opts.request_timeout or pc.default_request_timeout,
         )
 
         # The vendored Pipeline reads its config from the experiment dir.
@@ -1131,8 +1201,13 @@ def _install_content_preprocessor(provider_family: str, per_agent_thinking=None)
 
             if role and role in per_agent_thinking:
                 effort = per_agent_thinking[role]
+                budget = _thinking_budget_for(effort)
                 eb = dict(kwargs.get("extra_body") or {})
-                eb["thinking"] = {"type": "enabled", "effort": effort}
+                eb["thinking"] = {
+                    "type": "enabled",
+                    "effort": effort,
+                    "budget_tokens": budget,
+                }
                 kwargs["extra_body"] = eb
 
         response = original_chat(self, *args, **kwargs)

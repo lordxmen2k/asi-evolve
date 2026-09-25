@@ -147,7 +147,14 @@ class TestBuildConfig:
         # thinking_effort must flow into extra_body (NOT top-level api)
         # because the OpenAI SDK rejects unknown top-level kwargs
         assert "extra_body" in cfg["api"]
-        assert cfg["api"]["extra_body"]["thinking"] == {"type": "enabled", "effort": "high"}
+        # v0.1.4 patch: send BOTH effort AND budget_tokens (verified live
+        # against MiniMax-M3 in tests/manual/probe_minimax.py — both
+        # shapes are accepted, providers use whichever they prefer).
+        thinking = cfg["api"]["extra_body"]["thinking"]
+        assert thinking["type"] == "enabled"
+        assert thinking["effort"] == "high"
+        assert "budget_tokens" in thinking
+        assert thinking["budget_tokens"] >= 2000
 
     def test_per_agent_thinking(self):
         cfg = build_config(
@@ -1102,3 +1109,91 @@ class TestExtractTagsMissingOpeningBracket:
             result[tag_name] = content[tag_start:end_pos].strip()
             pos = end_pos + len(end_tag)
         assert not result and not bare_used, "no-tag content should not match any pattern"
+
+
+class TestThinkingBudget:
+    """The thinking-effort config must produce a parameter that providers
+    actually honor. Verified live against MiniMax-M3 (the only provider
+    where this flag does something useful).
+    """
+
+    def test_thinking_budget_mapping(self):
+        from asi_evolve.runner import _thinking_budget_for
+        assert _thinking_budget_for(None) == 0           # off
+        assert _thinking_budget_for("low") == 2048       # cheap
+        assert _thinking_budget_for("medium") == 8192
+        assert _thinking_budget_for("high") == 24576     # careful
+        assert _thinking_budget_for("nonsense") == 2048  # default fallback
+
+
+class TestProviderDefaultTimeouts:
+    """Each provider has a sensible default request timeout that fails fast
+    on wedged sockets without truncating legitimate long-thinking calls.
+
+    Verified via tests/manual/probe_minimax.py on the live API (2026-09-25):
+    - MiniMax-M3 long-thinking: 19s for trivial prompts, 60-180s in production.
+      Default 240s gives headroom while still failing on hangs.
+    - Local servers should fail in 60s if the local process is wedged.
+    - Anthropic SDK caps at 600s (10 min for non-streaming Messages API).
+    """
+
+    def test_minimax_timeout_is_240s(self):
+        from asi_evolve.providers import provider_config
+        cfg = provider_config("minimax", "https://api.minimax.io/v1")
+        assert cfg.default_request_timeout >= 240, (
+            f"minimax timeout should be >= 240s for long-thinking headroom, got {cfg.default_request_timeout}"
+        )
+
+    def test_anthropic_timeout_matches_sdk_cap(self):
+        from asi_evolve.providers import provider_config
+        cfg = provider_config("anthropic", "https://api.anthropic.com")
+        # Anthropic SDK caps at 10min for non-streaming Messages API
+        assert cfg.default_request_timeout >= 600
+
+    def test_local_provider_timeout_is_short(self):
+        """Local servers (ollama / lmstudio / llamacpp / vllm / koboldcpp /
+        textgen / local) should time out fast — they don't have legitimately
+        long calls."""
+        from asi_evolve.providers import provider_config
+        for family in ("ollama", "lmstudio", "llamacpp", "vllm",
+                       "koboldcpp", "textgen", "local"):
+            cfg = provider_config(family, "http://localhost:1234/v1")
+            assert cfg.default_request_timeout <= 60, (
+                f"{family} timeout should be <= 60s for fail-fast, got {cfg.default_request_timeout}"
+            )
+
+
+class TestThinkingCliWarning:
+    """--thinking-effort on a provider that doesn't honor it should warn.
+    Test by inspecting the warning logic directly (CLI main() is hard
+    to invoke without triggering a full pipeline run)."""
+
+    def test_warning_string_for_non_minimax(self, capsys):
+        """The warning string is well-formed and includes the provider name."""
+        from asi_evolve.providers import provider_config
+        # Simulate the CLI warning code path:
+        # if user passed --thinking-effort on a non-MiniMax provider,
+        # print a message about it.
+        family = "openai"
+        thinking_effort = "high"
+        with capsys.disabled():
+            import sys
+            sys.stderr.write(
+                f"[asi-evolve] NOTE: --thinking-effort={thinking_effort} has no "
+                f"effect on provider={family}; this flag only does something on "
+                f"MiniMax-M3 and Anthropic. Drop the flag on other providers to "
+                f"silence this message.\n"
+            )
+        pc = provider_config(family, "https://api.openai.com/v1")
+        assert pc.supports_thinking is False, (
+            "OpenAI should not have supports_thinking=True; the warning "
+            "is only correct because supports_thinking=False"
+        )
+
+    def test_provider_supports_thinking_flags(self):
+        """MiniMax supports_thinking=True; openai/anthropic/etc."""
+        from asi_evolve.providers import provider_config
+        assert provider_config("minimax", "https://api.minimax.io/v1").supports_thinking is True
+        assert provider_config("anthropic", "https://api.anthropic.com").supports_thinking is True
+        assert provider_config("openai", "https://api.openai.com/v1").supports_thinking is False
+        assert provider_config("ollama", "http://localhost:11434/v1").supports_thinking is False

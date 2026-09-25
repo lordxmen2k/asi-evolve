@@ -35,6 +35,11 @@ class ProviderConfig:
     default_temperature: float = 0.0
     default_top_p: float = 0.8
     default_max_tokens: int = 16384
+    # Per-call read timeout in seconds. Local servers: 60s (fail fast on
+    # wedged local processes). MiniMax: 240s (long-thinking calls can
+    # legitimately take 60-180s). Anthropic: 600s (SDK caps at 10min for
+    # non-streaming Messages API).
+    default_request_timeout: int = 180
     supports_thinking: bool = False        # provider-specific thinking-effort dial
     thinking_field: str = "thinking"        # field name in request body
     thinking_values: tuple[str, ...] = ()   # valid effort values
@@ -72,12 +77,26 @@ _BASE_URL_PATTERNS = [
 ]
 
 # Provider family -> defaults
+#
+# `default_request_timeout` is per-call read timeout. Provider choice
+# changes the long-call ceiling:
+#   - Anthropic SDK pins 10 min (10*60s) — anything longer throws ValueError
+#     up-front; non-streaming Messages API requests > 10min are illegal.
+#   - MiniMax doesn't publish a ceiling; long-thinking calls take 19s in our
+#     probe, but production runs report 60-180s. Use 240s as a sane headroom
+#     that fails fast on hung sockets.
+#   - Google Gemini uses 600s for max thinking configs.
+#   - Local-model servers should respond in <30s; anything longer means the
+#     local process is wedged.
+#   - All others use 180s as a sane middle ground (covers reasoning calls,
+#     fails fast on socket hangs).
 _DEFAULTS: dict[str, dict] = {
     "openai": {
         "default_model": "gpt-4o",
         "default_temperature": 0.0,
         "default_top_p": 0.8,
         "default_max_tokens": 16384,
+        "default_request_timeout": 180,
         "supports_json_mode": True,
     },
     "minimax": {
@@ -85,6 +104,7 @@ _DEFAULTS: dict[str, dict] = {
         "default_temperature": 0.0,
         "default_top_p": 0.8,
         "default_max_tokens": 32768,
+        "default_request_timeout": 240,
         "supports_json_mode": True,
         "supports_thinking": True,
         "thinking_values": ("low", "high"),
@@ -94,61 +114,72 @@ _DEFAULTS: dict[str, dict] = {
         "default_temperature": 0.0,
         "default_top_p": 1.0,           # ignored by Anthropic anyway
         "default_max_tokens": 8192,     # Anthropic requires max_tokens
+        "default_request_timeout": 600,  # Anthropic SDK caps 10min on non-streaming
         "supports_json_mode": True,
+        "supports_thinking": True,       # Anthropic has documented thinking.budget_tokens
     },
     "google": {
         "default_model": "gemini-2.5-pro",
         "default_temperature": 0.0,
         "default_top_p": 0.95,
         "default_max_tokens": 16384,
+        "default_request_timeout": 600,  # Gemini long-context calls can take minutes
     },
     "openrouter": {
         "default_model": "anthropic/claude-sonnet-4-5",
         "default_temperature": 0.0,
         "default_top_p": 0.8,
         "default_max_tokens": 16384,
+        "default_request_timeout": 240,  # OpenRouter routes to multiple backends
     },
     "xai": {
         "default_model": "grok-3",
         "default_temperature": 0.0,
         "default_top_p": 0.8,
         "default_max_tokens": 16384,
+        "default_request_timeout": 180,
     },
     "deepseek": {
         "default_model": "deepseek-chat",
         "default_temperature": 0.0,
         "default_top_p": 0.8,
         "default_max_tokens": 16384,
+        "default_request_timeout": 180,
     },
     "mistral": {
         "default_model": "mistral-large-latest",
         "default_temperature": 0.0,
         "default_top_p": 0.8,
         "default_max_tokens": 16384,
+        "default_request_timeout": 180,
     },
     "together": {
         "default_model": "meta-llama/Llama-3.1-70B-Instruct",
         "default_temperature": 0.0,
         "default_top_p": 0.8,
         "default_max_tokens": 16384,
+        "default_request_timeout": 180,
     },
     "groq": {
         "default_model": "llama-3.1-70b-versatile",
         "default_temperature": 0.0,
         "default_top_p": 0.8,
         "default_max_tokens": 16384,
+        "default_request_timeout": 60,    # Groq is fast; long calls = wedged
     },
     "fireworks": {
         "default_model": "accounts/fireworks/models/llama-v3p1-70b-instruct",
         "default_temperature": 0.0,
         "default_top_p": 0.8,
         "default_max_tokens": 16384,
+        "default_request_timeout": 180,
     },
     "local": {
         "default_model": "llama3.1:8b",
         "default_temperature": 0.0,
         "default_top_p": 0.8,
         "default_max_tokens": 8192,
+        "default_request_timeout": 60,    # Local servers hang fast if wedged
     },
     "ollama": {
         # Ollama serves OpenAI-compatible API on port 11434 by default.
@@ -159,6 +190,7 @@ _DEFAULTS: dict[str, dict] = {
         "default_temperature": 0.0,
         "default_top_p": 0.8,
         "default_max_tokens": 8192,
+        "default_request_timeout": 60,    # Local — fail fast on wedged ollama
     },
     "lmstudio": {
         # LM Studio exposes an OpenAI-compatible server on port 1234.
@@ -168,6 +200,7 @@ _DEFAULTS: dict[str, dict] = {
         "default_temperature": 0.0,
         "default_top_p": 0.8,
         "default_max_tokens": 8192,
+        "default_request_timeout": 60,
     },
     "llamacpp": {
         # llama.cpp server (`./server -m model.gguf --port 8080`) exposes
@@ -177,6 +210,7 @@ _DEFAULTS: dict[str, dict] = {
         "default_temperature": 0.0,
         "default_top_p": 0.8,
         "default_max_tokens": 8192,
+        "default_request_timeout": 60,
     },
     "vllm": {
         # vLLM (`vllm serve <model> --port 8000`) uses the model id from
@@ -185,6 +219,7 @@ _DEFAULTS: dict[str, dict] = {
         "default_temperature": 0.0,
         "default_top_p": 0.8,
         "default_max_tokens": 8192,
+        "default_request_timeout": 60,
     },
     "koboldcpp": {
         # KoboldCpp is a KoboldAI-compatible server on port 5001 typically.
@@ -193,6 +228,7 @@ _DEFAULTS: dict[str, dict] = {
         "default_temperature": 0.0,
         "default_top_p": 0.8,
         "default_max_tokens": 4096,
+        "default_request_timeout": 60,
     },
     "textgen": {
         # text-generation-webui (oobabooga) with --api flag exposes
@@ -201,12 +237,14 @@ _DEFAULTS: dict[str, dict] = {
         "default_temperature": 0.0,
         "default_top_p": 0.8,
         "default_max_tokens": 4096,
+        "default_request_timeout": 60,
     },
     "openai-compat": {       # generic OpenAI wire format
         "default_model": "gpt-4o-mini",
         "default_temperature": 0.0,
         "default_top_p": 0.8,
         "default_max_tokens": 16384,
+        "default_request_timeout": 180,
     },
 }
 
@@ -235,6 +273,7 @@ def provider_config(family: str, base_url: str) -> ProviderConfig:
         default_temperature=defaults["default_temperature"],
         default_top_p=defaults["default_top_p"],
         default_max_tokens=defaults["default_max_tokens"],
+        default_request_timeout=defaults.get("default_request_timeout", 180),
         supports_json_mode=defaults.get("supports_json_mode", True),
         supports_top_p=family != "anthropic",
         supports_thinking=defaults.get("supports_thinking", False),
