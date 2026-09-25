@@ -143,6 +143,8 @@ usage: asi-run [-h] --problem PROBLEM --initial INITIAL --evaluator EVALUATOR
                [--thinking-effort-low | --thinking-effort-high]
                [--max-rounds MAX_ROUNDS] [--sample-n SAMPLE_N]
                [--max-hours MAX_HOURS] [--plateau PLATEAU] [--threshold THRESHOLD]
+               [--inter-call-delay INTER_CALL_DELAY]
+               [--max-consecutive-connection-failures MAX_CONSECUTIVE_CONNECTION_FAILURES]
                [--serve] [--port PORT] [--host HOST]
 ```
 
@@ -153,6 +155,8 @@ usage: asi-run [-h] --problem PROBLEM --initial INITIAL --evaluator EVALUATOR
 **MiniMax thinking effort:** `--thinking-effort high` uses careful planning (recommended for `Researcher` and `Manager` calls); `--thinking-effort low` is the cheap, fast default. If neither is set, the wrapper uses a per-agent default: `researcher=high, manager=high, engineer=low, analyzer=low`.
 
 **Loop control:** `--max-rounds` (default 50), `--max-hours`, `--plateau K`, `--threshold T`. Composite semantics: stop on **first-of** `{threshold, plateau, max-hours, max-rounds}`.
+
+**Resilience (v0.1.4):** `--inter-call-delay SECONDS` sleeps N seconds AFTER each successful LLM call (helps throttle provider rate limits); `--max-consecutive-connection-failures N` is the circuit-breaker that stops the run after N consecutive `APIConnectionError` steps instead of burning the rest of the round budget on dead network. See section E.2 below.
 
 **Surface:** `--serve` boots the Flask dashboard on `--host:--port` (default `127.0.0.1:5000`).
 
@@ -193,6 +197,32 @@ The JS polls `/api/run/<id>/status` every 2 seconds and updates the status card,
 **Composite semantics:** threshold is checked first (most decisive), then plateau, then wall-clock, then round budget. `first-of {threshold, plateau, max-hours, max-rounds}`.
 
 To stop on `"first of plateau or 8 rounds or 2 hours"`: `--plateau 3 --max-rounds 8 --max-hours 2`.
+
+### E.2 Resilience knobs (v0.1.4)
+
+When your provider is flaky or rate-limited, two extra flags keep a run from
+burning hours on dead networks:
+
+| Knob | Fires when | CLI flag | Default |
+|---|---|---|---|
+| Inter-call delay | sleep N seconds AFTER each successful LLM call | `--inter-call-delay 2.0` | 0 (off) |
+| Connection circuit-breaker | N consecutive `APIConnectionError` steps | `--max-consecutive-connection-failures 3` | 3 |
+
+**Why inter-call-delay:** providers like MiniMax-M3 enforce a per-minute
+quota during peak hours. The default retry policy already waits 5s between
+retries of the *same* call; this knob adds a sleep *between successful calls*
+so you don't trip the quota on long runs.
+
+**Why circuit-breaker:** without it, a single TCP-reset storm keeps the
+runner spinning through 3 retries × 9 minutes = 27 minutes per failed step.
+With `--max-consecutive-connection-failures 3`, the run aborts with
+`StopReason("connection_failures", ...)` after 3 dead steps in a row
+(~3 × 9 minutes = ~27 minutes) instead of running the full budget.
+
+**Note on plateau (v0.1.4 behavior change):** a round where the LLM call
+drops or the eval script crashes now increments the plateau counter the same
+way a non-improving successful step does. Previously, `--plateau 3` would
+silently ignore failed rounds and never fire during connection storms.
 
 ### F. Provider matrix (cross-provider)
 
@@ -1594,6 +1624,26 @@ The polling is 2-second intervals. Click Stop again — if the run is mid-round 
 
 **Can I run multiple experiments in parallel from the same machine?**
 Yes — but each one needs its own `--name` and `--output` directory to avoid colliding. ASI-Evolve's database and cognition store will overwrite each other if they share a directory.
+
+**How do I run a long job against a flaky provider without burning 8 hours on dead network?**
+Use the resilience knobs together:
+
+```bash
+asi-run \
+  --problem problem.md \
+  --initial initial_program.py \
+  --evaluator evaluator.py \
+  --eval-script eval.sh \
+  --name my-job \
+  --inter-call-delay 3 \
+  --max-consecutive-connection-failures 2 \
+  --plateau 5 \
+  --max-hours 8 \
+  --max-rounds 30 \
+  --output runs/my-job
+```
+
+This will: throttle every successful LLM call by 3 seconds, abort after 2 consecutive connection drops (~18 minutes of dead retries), and stop on whichever of {5-round plateau, 8-hour wall clock, 30-round budget} fires first.
 
 # License
 
