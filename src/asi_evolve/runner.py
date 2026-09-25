@@ -209,7 +209,12 @@ def build_config(
             "temperature": temperature,
             "top_p": top_p,
             "max_tokens": max_tokens,
-            "seed": 42,
+            # v0.1.4: removed fixed seed=42. A hard-coded seed combined
+            # with temperature=0 produced byte-identical LLM output
+            # across rounds for local models (the same candidate got
+            # re-generated forever, with the same score). Without the
+            # seed AND with temperature=0.3 each call has fresh
+            # sampling and produces a different candidate.
             "timeout": 300,
             "retry_times": 3,
             "retry_delay": 5,
@@ -420,7 +425,14 @@ class RunOptions:
     base_url: str = "https://api.minimax.io/v1"
     api_key: str = ""
     model: str = "MiniMax-M3"
-    temperature: float = 0.0
+    # v0.1.4: default temperature 0.3 (was 0.0). At temperature=0 small
+    # local models like qwen2.5-coder:7b get stuck in local minima
+    # and produce byte-identical output across rounds (the LLM
+    # keeps regenerating "Priority-Aware Memory-Aware Scheduler with
+    # Latency and Fairness Constraints" with score 0.1547 forever).
+    # 0.3 is enough to break the determinism without making outputs
+    # random. Override per-provider in build_config below.
+    temperature: float = 0.3
     top_p: float = 0.8
     max_tokens: int = 16384
     thinking_effort: Optional[str] = None

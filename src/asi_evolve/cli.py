@@ -114,8 +114,10 @@ Examples:
     )
     parser.add_argument(
         "--temperature", "-T",
-        type=float, default=0.0,
-        help="Sampling temperature. Default 0.0 (deterministic).",
+        type=float, default=0.3,
+        help="Sampling temperature. Default 0.3 — breaks determinism for "
+             "small local models that get stuck in local minima. Use 0.0 for "
+             "fully reproducible MiniMax runs.",
     )
     parser.add_argument(
         "--top-p",
