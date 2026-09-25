@@ -103,10 +103,12 @@ class EvolveLogger:
         self.logger.error(msg)
         if self.log_dir is not None:
             try:
+                import datetime as _dt
                 errors_log = self.log_dir / "errors.log"
                 self.log_dir.mkdir(parents=True, exist_ok=True)
+                ts = _dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 with open(errors_log, "a", encoding="utf-8") as fh:
-                    fh.write(f"[{self.logger.handlers[0].formatter.formatTime(self.logger.makeRecord('', 0, '', 0, msg, None, None)) if self.logger.handlers else ''}] {msg}\n")
+                    fh.write(f"[{ts}] [ERROR] {msg}\n")
             except Exception:
                 # If file write fails (disk full, permissions), don't crash
                 pass
@@ -135,10 +137,14 @@ class EvolveLogger:
                 errors_log = self.log_dir / "errors.log"
                 with open(errors_log, "a", encoding="utf-8") as fh:
                     fh.write(f"\n--- {label} ({type(exc).__name__}) ---\n")
-                    fh.write(_tb.format_exception(type(exc), exc, exc.__traceback__))
+                    # format_exception returns a list of strings; join them.
+                    tb_lines = _tb.format_exception(type(exc), exc, exc.__traceback__)
+                    fh.write("".join(tb_lines))
                     fh.write("\n")
-            except Exception:
-                pass
+            except Exception as write_err:
+                # Don't crash the run if file writing fails, but DO log the
+                # write error so we can debug it later.
+                self.logger.warning(f"errors.log write failed: {write_err}")
 
     def log_llm_call(self, call_info: Dict[str, Any]):
         """Record aggregate statistics for one LLM call."""

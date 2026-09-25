@@ -91,8 +91,11 @@ Examples:
         type=str, default="minimax",
         choices=["openai", "anthropic", "minimax", "google", "openrouter",
                  "xai", "deepseek", "mistral", "together", "groq", "fireworks",
-                 "local", "openai-compat"],
-        help="LLM provider. Default: minimax.",
+                 "ollama", "lmstudio", "llamacpp", "vllm",
+                 "koboldcpp", "textgen", "local", "openai-compat"],
+        help="LLM provider. Default: minimax. Local options: ollama, lmstudio, "
+             "llamacpp, vllm, koboldcpp, textgen — auto-detected from "
+             "--base-url or pick explicitly.",
     )
     parser.add_argument(
         "--base-url",
@@ -216,15 +219,33 @@ Examples:
             "together": "TOGETHER_API_KEY",
             "groq": "GROQ_API_KEY",
             "fireworks": "FIREWORKS_API_KEY",
+            # Local-model servers don't require real API keys, but the
+            # OpenAI SDK still wants a non-empty string. We fall back to
+            # "EMPTY" if no env var is set.
+            "ollama": "OLLAMA_API_KEY",
+            "lmstudio": "LMSTUDIO_API_KEY",
+            "llamacpp": "LLAMACPP_API_KEY",
+            "vllm": "VLLM_API_KEY",
+            "koboldcpp": "KOBOLDCPP_API_KEY",
+            "textgen": "TEXTGEN_API_KEY",
             "local": "LOCAL_API_KEY",
             "openai-compat": "OPENAI_API_KEY",
         }
         env_var = env_var_map.get(args.provider, "OPENAI_API_KEY")
         args.api_key = os.environ.get(env_var, "")
         if not args.api_key:
-            print(
-                f"asi-evolve: no API key. Set ${env_var} or pass --api-key.",
-                file=sys.stderr,
+            # Local servers accept "EMPTY" or any placeholder — the SDK
+            # still sends the Authorization header but the server ignores it.
+            local_providers = {
+                "ollama", "lmstudio", "llamacpp", "vllm",
+                "koboldcpp", "textgen", "local",
+            }
+            if args.provider in local_providers:
+                args.api_key = "EMPTY"
+            else:
+                print(
+                    f"asi-evolve: no API key. Set ${env_var} or pass --api-key.",
+                    file=sys.stderr,
             )
             return 2
 

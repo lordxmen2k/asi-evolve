@@ -26,6 +26,34 @@
   ...)` instead of burning through another 9-minute retry budget per step.
   Default 3.
 
+- **6 new local-model provider families**: `ollama` (port 11434), `lmstudio`
+  (port 1234), `llamacpp` (port 8080), `vllm` (port 8000), `koboldcpp`
+  (port 5001), `textgen` (port 7860). Auto-detected from `--base-url` —
+  just point at the running local server. No API key needed (falls back to
+  `"EMPTY"`). Each family gets a sensible default model + max_tokens.
+
+- **`--version` / `-V` CLI flag.** Previously `asi-run --version` dumped
+  full help + an "arguments required" error. Now exits 0 with the
+  formatted version string and short-circuits before required-arg
+  validation. Implemented via argparse's native `version` action.
+
+- **`logger.error_trace(label, exc)` helper.** Replaces the upstream
+  framework's `self.logger.error(traceback.format_exc())` calls (6 spots
+  in `pipeline/main.py`) with a one-line summary to stdout and the full
+  traceback to `experiment_dir/logs/errors.log`. Long Python stacks no
+  longer pollute the run console.
+
+- **Ctrl-C actually stops the run.** First Ctrl-C sets the soft-stop flag
+  + prints "finishing current step". Second Ctrl-C restores the default
+  SIGINT handler and re-raises `KeyboardInterrupt` — exits with code 130
+  within a second, even mid-LLM-call. Verified end-to-end via subprocess.
+
+- **Circuit breaker raises `CircuitBreakerTripped` mid-run.** When the
+  `--max-consecutive-connection-failures` threshold is hit, the LLMClient
+  sets `_circuit_breaker_tripped=True`. The very next `chat()` that fails
+  re-raises `CircuitBreakerTripped` instead of going through the full
+  9-minute retry budget, so `runner.run()` exits immediately.
+
 ### Changed
 
 - **Plateau counter now ticks on failed steps too.** A round where

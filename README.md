@@ -239,9 +239,15 @@ silently ignore failed rounds and never fire during connection storms.
 | `together` | `https://api.together.xyz/v1` | `meta-llama/Llama-3.1-70B-Instruct` | no |
 | `groq` | `https://api.groq.com/openai/v1` | `llama-3.1-70b-versatile` | no |
 | `fireworks` | `https://api.fireworks.ai/inference/v1` | `accounts/fireworks/models/llama-v3p1-70b-instruct` | no |
-| `local` | `http://localhost:<port>/v1` | provider-specific | depends on the local server |
+| `ollama` (local) | `http://localhost:11434/v1` | `llama3.1:8b` | depends on the model |
+| `lmstudio` (local) | `http://localhost:1234/v1` | `local-model` | depends on the model |
+| `llamacpp` (local) | `http://localhost:8080` | `gpt-3.5-turbo` | no |
+| `vllm` (local) | `http://localhost:8000/v1` | `meta-llama/Llama-3.1-8B-Instruct` | no |
+| `koboldcpp` (local) | `http://localhost:5001/v1` | `koboldcpp` | no |
+| `textgen` (local) | `http://localhost:7860` | `text-generation-webui` | no |
+| `local` | `http://localhost:<port>/v1` | provider-specific | catch-all for any localhost URL |
 
-`detect_provider()` infers the family from a substring match against the base URL. Unknown hosts fall through to `openai-compat`. Anthropic requires `--provider=anthropic` because the wire format is structurally different (different message format, `max_tokens` required).
+`detect_provider()` infers the family from a substring match against the base URL — most popular local servers have unique default ports that get auto-detected. Unknown hosts fall through to `openai-compat`. Anthropic requires `--provider=anthropic` because the wire format is structurally different (different message format, `max_tokens` required). Local servers accept `"EMPTY"` as an API key — the wrapper falls back to that automatically when no env var is set, so you don't need a real key for Ollama/LM Studio/etc.
 
 ### G. Citation
 
@@ -1644,6 +1650,49 @@ asi-run \
 ```
 
 This will: throttle every successful LLM call by 3 seconds, abort after 2 consecutive connection drops (~18 minutes of dead retries), and stop on whichever of {5-round plateau, 8-hour wall clock, 30-round budget} fires first.
+
+**How do I run against a local model (Ollama, LM Studio, llama.cpp, vLLM)?**
+asi-evolve auto-detects 6 popular local servers by URL/port. Just point `--base-url` at the running server:
+
+```bash
+# Ollama — first `ollama pull qwen2.5-coder:32b` then `ollama serve`
+asi-run \
+  --problem problem.md --initial initial.py --evaluator eval.py \
+  --eval-script eval.sh --cognition cognition.md \
+  --name my_run --provider ollama \
+  --base-url http://localhost:11434/v1 \
+  --model qwen2.5-coder:32b \
+  --max-rounds 8 --max-consecutive-connection-failures 5 \
+  --output runs/my_run
+
+# LM Studio — start server in GUI on port 1234
+asi-run \
+  --problem problem.md --initial initial.py --evaluator eval.py \
+  --eval-script eval.sh --cognition cognition.md \
+  --name my_run --provider lmstudio \
+  --base-url http://localhost:1234/v1 \
+  --model "" \
+  --output runs/my_run
+
+# llama.cpp server — `./server -m model.gguf --port 8080`
+asi-run \
+  --problem problem.md --initial initial.py --evaluator eval.py \
+  --eval-script eval.sh --cognition cognition.md \
+  --name my_run --provider llamacpp \
+  --base-url http://localhost:8080 \
+  --output runs/my_run
+
+# vLLM — `vllm serve meta-llama/Llama-3.1-70B-Instruct --port 8000`
+asi-run \
+  --problem problem.md --initial initial.py --evaluator eval.py \
+  --eval-script eval.sh --cognition cognition.md \
+  --name my_run --provider vllm \
+  --base-url http://localhost:8000/v1 \
+  --model meta-llama/Llama-3.1-70B-Instruct \
+  --output runs/my_run
+```
+
+No API key needed for any local server — the wrapper falls back to `"EMPTY"` automatically. For local inference, bump `--max-consecutive-connection-failures` to 5+ (local 70B models can take 30-60s per call, longer than cloud).
 
 # License
 

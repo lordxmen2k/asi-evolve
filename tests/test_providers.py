@@ -43,8 +43,36 @@ class TestDetectProvider:
         assert detect_provider("https://api.mistral.ai/v1") == "mistral"
 
     def test_local_ollama(self):
-        assert detect_provider("http://localhost:11434/v1") == "local"
-        assert detect_provider("http://127.0.0.1:11434/v1") == "local"
+        # Ollama default port (11434) is detected as 'ollama' specifically
+        assert detect_provider("http://localhost:11434/v1") == "ollama"
+        assert detect_provider("http://127.0.0.1:11434/v1") == "ollama"
+
+    def test_local_lmstudio(self):
+        # LM Studio default port (1234)
+        assert detect_provider("http://localhost:1234/v1") == "lmstudio"
+
+    def test_local_llamacpp(self):
+        # llama.cpp server default port (8080)
+        assert detect_provider("http://localhost:8080") == "llamacpp"
+        assert detect_provider("http://localhost:8080/v1") == "llamacpp"
+
+    def test_local_vllm(self):
+        # vLLM default port (8000)
+        assert detect_provider("http://localhost:8000/v1") == "vllm"
+
+    def test_local_koboldcpp(self):
+        # KoboldCpp default port (5001 alt)
+        assert detect_provider("http://localhost:5001/v1") == "koboldcpp"
+
+    def test_local_textgen(self):
+        # text-generation-webui (oobabooga) default port is 7860
+        assert detect_provider("http://localhost:7860") == "textgen"
+
+    def test_local_catchall(self):
+        # Any localhost URL we don't recognize falls to generic 'local'
+        assert detect_provider("http://localhost:9999/v1") == "local"
+        assert detect_provider("http://localhost:9999") == "local"
+        assert detect_provider("http://127.0.0.1:7777/v1") == "local"
 
     def test_unknown_falls_back(self):
         # Generic OpenAI-compat (not a known provider)
@@ -53,6 +81,30 @@ class TestDetectProvider:
     def test_none_defaults_to_openai(self):
         assert detect_provider(None) == "openai"
         assert detect_provider("") == "openai"
+
+    def test_provider_explicit_override(self):
+        """User can force --provider even if auto-detect would pick something else."""
+        # 11434 is Ollama by default, but user can force lmstudio if they
+        # set LM Studio to listen on 11434
+        # (This test is conceptual — actual override happens via the CLI
+        # --provider flag, not via the detect function. detect() just
+        # returns the URL-based guess.)
+        assert detect_provider("http://localhost:11434/v1") == "ollama"
+
+    def test_local_provider_configs(self):
+        """Each local family gets a sensible default model."""
+        pc_ollama = provider_config("ollama", "http://localhost:11434/v1")
+        assert pc_ollama.family == "ollama"
+        assert pc_ollama.default_model  # non-empty
+
+        pc_lms = provider_config("lmstudio", "http://localhost:1234/v1")
+        assert pc_lms.family == "lmstudio"
+
+        pc_vllm = provider_config("vllm", "http://localhost:8000/v1")
+        assert pc_vllm.family == "vllm"
+
+        pc_cpp = provider_config("llamacpp", "http://localhost:8080")
+        assert pc_cpp.family == "llamacpp"
 
 
 class TestProviderConfig:

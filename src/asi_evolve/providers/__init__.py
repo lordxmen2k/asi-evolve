@@ -40,7 +40,9 @@ class ProviderConfig:
     thinking_values: tuple[str, ...] = ()   # valid effort values
 
 
-# Detection table: known base-url substrings -> provider family
+# Detection table: known base-url substrings -> provider family.
+# Order matters — most-specific patterns first so e.g. "11434" (Ollama's
+# default port) matches before the generic "localhost" rule.
 _BASE_URL_PATTERNS = [
     ("api.openai.com",       "openai"),
     ("anthropic.com",        "anthropic"),
@@ -53,8 +55,20 @@ _BASE_URL_PATTERNS = [
     ("api.groq.com",         "groq"),
     ("api.fireworks.ai",     "fireworks"),
     ("api.minimax.io",       "minimax"),
-    ("localhost",            "local"),
-    ("127.0.0.1",            "local"),
+    # Local-model servers — each has a distinctive default port/path.
+    # User can run any of these and asi-evolve auto-detects from the URL.
+    # NOTE: order matters. More-specific port matches come first. If two
+    # servers share a default port (e.g. KoboldCpp and text-gen both use
+    # 5001), the FIRST listed wins. Use --provider=... to force a specific
+    # server type if you run a less-common tool on a non-default port.
+    ("11434",                "ollama"),       # Ollama default (http://localhost:11434/v1)
+    ("1234",                 "lmstudio"),     # LM Studio default (http://localhost:1234/v1)
+    ("8080",                 "llamacpp"),     # llama.cpp server default (http://localhost:8080)
+    ("8000",                 "vllm"),         # vLLM default (http://localhost:8000/v1)
+    ("5001",                 "koboldcpp"),    # KoboldCpp default (5001 alt)
+    ("7860",                 "textgen"),      # text-generation-webui (oobabooga) default
+    ("localhost",            "local"),        # catch-all for any localhost URL
+    ("127.0.0.1",            "local"),        # same, IPv4
 ]
 
 # Provider family -> defaults
@@ -135,6 +149,58 @@ _DEFAULTS: dict[str, dict] = {
         "default_temperature": 0.0,
         "default_top_p": 0.8,
         "default_max_tokens": 8192,
+    },
+    "ollama": {
+        # Ollama serves OpenAI-compatible API on port 11434 by default.
+        # Run `ollama pull llama3.1:8b` then `ollama serve`.
+        # User must specify --model with their pulled model tag, e.g.
+        # --model "qwen2.5-coder:32b" or "deepseek-coder-v2:16b".
+        "default_model": "llama3.1:8b",
+        "default_temperature": 0.0,
+        "default_top_p": 0.8,
+        "default_max_tokens": 8192,
+    },
+    "lmstudio": {
+        # LM Studio exposes an OpenAI-compatible server on port 1234.
+        # User picks the model in the LM Studio GUI; --model must match
+        # the loaded model's identifier (often empty string or "local-model").
+        "default_model": "local-model",
+        "default_temperature": 0.0,
+        "default_top_p": 0.8,
+        "default_max_tokens": 8192,
+    },
+    "llamacpp": {
+        # llama.cpp server (`./server -m model.gguf --port 8080`) exposes
+        # an OpenAI-compatible API at port 8080. Model name in --model
+        # is often blank or "gpt-3.5-turbo" (alias).
+        "default_model": "gpt-3.5-turbo",
+        "default_temperature": 0.0,
+        "default_top_p": 0.8,
+        "default_max_tokens": 8192,
+    },
+    "vllm": {
+        # vLLM (`vllm serve <model> --port 8000`) uses the model id from
+        # HuggingFace, e.g. "meta-llama/Llama-3.1-8B-Instruct".
+        "default_model": "meta-llama/Llama-3.1-8B-Instruct",
+        "default_temperature": 0.0,
+        "default_top_p": 0.8,
+        "default_max_tokens": 8192,
+    },
+    "koboldcpp": {
+        # KoboldCpp is a KoboldAI-compatible server on port 5001 typically.
+        # Has partial OpenAI-compat at /v1.
+        "default_model": "koboldcpp",
+        "default_temperature": 0.0,
+        "default_top_p": 0.8,
+        "default_max_tokens": 4096,
+    },
+    "textgen": {
+        # text-generation-webui (oobabooga) with --api flag exposes
+        # an OpenAI-compat endpoint on port 5001.
+        "default_model": "text-generation-webui",
+        "default_temperature": 0.0,
+        "default_top_p": 0.8,
+        "default_max_tokens": 4096,
     },
     "openai-compat": {       # generic OpenAI wire format
         "default_model": "gpt-4o-mini",

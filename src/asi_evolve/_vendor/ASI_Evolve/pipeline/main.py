@@ -4,7 +4,6 @@ The pipeline wires together the manager, researcher, engineer, and analyzer
 agents, then executes the evolutionary loop in sequential or parallel mode.
 """
 import json
-import traceback
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
@@ -282,8 +281,7 @@ class Pipeline:
                     base_code=base_code,
                 )
             except Exception as e:
-                self.logger.error(f"Researcher failed: {type(e).__name__}: {e}")
-                self.logger.error(traceback.format_exc())
+                self.logger.error_trace("Researcher", e)
                 return None
             
             node = Node(
@@ -321,8 +319,7 @@ class Pipeline:
                         node.meta_info["error"] = engineer_result.get("error")
                         
                 except Exception as e:
-                    self.logger.error(f"Engineer failed: {type(e).__name__}: {e}")
-                    self.logger.error(traceback.format_exc())
+                    self.logger.error_trace("Engineer", e)
                     node.meta_info["success"] = False
                     node.meta_info["error"] = str(e)
                     node.score = 0.0
@@ -343,8 +340,7 @@ class Pipeline:
                     )
                     node.analysis = analyzer_result.get("analysis", "")
                 except Exception as e:
-                    self.logger.error(f"Analyzer failed: {type(e).__name__}: {e}")
-                    self.logger.error(traceback.format_exc())
+                    self.logger.error_trace("Analyzer", e)
                     node.analysis = f"Analysis failed: {e}"
             else:
                 if "temp" in engineer_result:
@@ -365,8 +361,7 @@ class Pipeline:
             
         except Exception as e:
             self.logger.error(f"Step {current_step} failed with unexpected error:")
-            self.logger.error(f"{type(e).__name__}: {e}")
-            self.logger.error(traceback.format_exc())
+            self.logger.error_trace(f"Step {current_step}", e)
             return None
     
     def _run_manager(self, task_description: str):
@@ -468,8 +463,7 @@ class Pipeline:
                     node.meta_info["error"] = engineer_result.get("error")
             
             except Exception as e:
-                self.logger.error(f"Initial Engineer failed: {type(e).__name__}: {e}")
-                self.logger.error(traceback.format_exc())
+                self.logger.error_trace("Initial Engineer", e)
                 node.meta_info["success"] = False
                 node.meta_info["error"] = str(e)
                 node.score = 0.0
@@ -484,8 +478,7 @@ class Pipeline:
                 )
                 node.analysis = analyzer_result.get("analysis", "")
             except Exception as e:
-                self.logger.error(f"Initial Analyzer failed: {type(e).__name__}: {e}")
-                self.logger.error(traceback.format_exc())
+                self.logger.error_trace("Initial Analyzer", e)
                 node.analysis = f"Analysis failed: {e}"
         
         node_id = self.database.add(node)
@@ -559,7 +552,7 @@ class Pipeline:
                 except Exception as e:
                     failed_steps += 1
                     self.logger.error(f"Worker encountered unexpected error: {type(e).__name__}: {e}")
-                    self.logger.error(traceback.format_exc())
+                    self.logger.error_trace("Worker", e)
         
         self.logger.info(f"Parallel pipeline completed: {completed_steps} successful, {failed_steps} failed")
         self.logger.finish()
