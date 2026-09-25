@@ -27,8 +27,22 @@ cd "$SCRIPT_DIR"
 # Find the Python the user is invoking
 PYTHON="$(command -v python)"
 if [ -z "$PYTHON" ]; then
-    echo "asi-evolve install: 'python' not found on PATH"
-    exit 1
+    # Last-ditch: try common Windows Python locations
+    for candidate in \
+        "/c/Python314/python.exe" \
+        "/c/Python311/python.exe" \
+        "/c/Python310/python.exe" \
+        "/c/Users/$USER/AppData/Local/Programs/Python/Python314/python.exe" \
+        "/c/Users/$USER/AppData/Local/Programs/Python/Python311/python.exe"; do
+        if [ -x "$candidate" ]; then
+            PYTHON="$candidate"
+            break
+        fi
+    done
+    if [ -z "$PYTHON" ]; then
+        echo "asi-evolve install: 'python' not found on PATH and no common install"
+        exit 1
+    fi
 fi
 
 PY_VERSION="$("$PYTHON" --version 2>&1)"
@@ -47,9 +61,16 @@ rm -rf dist/ build/ src/asi_evolve.egg-info/
 # Install the freshly built wheel
 WHEEL="$(ls dist/*.whl | head -1)"
 echo "asi-evolve install: installing $WHEEL"
-if ! "$PYTHON" -m pip install --force-reinstall "$WHEEL" 2>/dev/null; then
+
+# --no-user is critical: without it, pip on a sandboxed Windows install
+# (e.g. when system site-packages is read-only) installs scripts into
+# the *user* site-packages (C:\Users\<you>\AppData\Roaming\Python\Python314\)
+# instead of the Python the user actually invoked. That script dir is
+# NOT on PATH, so the entry point appears "missing" — exactly the symptom
+# the user has been hitting.
+if ! "$PYTHON" -m pip install --force-reinstall --no-user "$WHEEL" 2>/dev/null; then
     echo "asi-evolve install: pip failed (probably network); retrying with --no-deps"
-    "$PYTHON" -m pip install --force-reinstall --no-deps "$WHEEL"
+    "$PYTHON" -m pip install --force-reinstall --no-deps --no-user "$WHEEL"
 fi
 
 # Verify

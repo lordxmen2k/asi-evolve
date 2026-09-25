@@ -46,12 +46,18 @@ python -m build --no-isolation
 if errorlevel 1 exit /b 1
 
 REM Install the freshly built wheel
+REM --no-user is critical: without it, pip on a sandboxed Windows install
+REM (e.g. when system site-packages is read-only) installs scripts into
+REM the user site-packages (C:\Users\<you>\AppData\Roaming\Python\Python314\)
+REM instead of the Python the user actually invoked. That script dir is
+REM NOT on PATH, so the entry point appears "missing" — exactly the symptom
+REM the user has been hitting.
 for %%f in (dist\*.whl) do (
     echo asi-evolve install: installing %%f
-    python -m pip install --force-reinstall "%%f" >nul 2>&1
+    python -m pip install --force-reinstall --no-user "%%f" >nul 2>&1
     if errorlevel 1 (
         echo asi-evolve install: pip failed ^^(probably network^); retrying with --no-deps
-        python -m pip install --force-reinstall --no-deps "%%f"
+        python -m pip install --force-reinstall --no-deps --no-user "%%f"
     )
     goto :verify
 )
