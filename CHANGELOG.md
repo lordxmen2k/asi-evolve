@@ -91,3 +91,9 @@ If you publish results:
 ```
 
 [0.1.0]: https://github.com/lordxmen2k/asi-evolve/releases/tag/v0.1.0
+
+## [0.1.3] — 2026-09-25
+
+### Fixed
+
+- **Bash resolution + diagnostic logging.** On Windows, `subprocess.Popen(["bash", ...])` may resolve to a bash that doesn't understand POSIX-style paths even after our cygpath conversion. v0.1.3 explicitly resolves bash.exe from `C:/Program Files/Git/bin/bash.exe` (the canonical Git Bash location) and adds stderr diagnostic logging so future failures show the exact path being passed.

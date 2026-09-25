@@ -157,8 +157,24 @@ class Engineer(BaseAgent):
                     if os.path.isfile(alt):
                         script_path = alt
 
+            # Diagnostic: log the exact path being passed to bash
+            import sys as _sys
+            print(f"[engineer._run_script] argv=[bash, {script_path!r}], cwd={cwd}, exists={os.path.isfile(script_path)}", file=_sys.stderr, flush=True)
+            # Resolve bash explicitly. On Windows + Git Bash, "bash" on PATH
+            # may resolve to a wrapper that doesn't understand /c/ paths.
+            bash_exe = "bash"
+            if os.name == "nt":
+                import shutil as _shutil
+                for candidate in (
+                    "C:/Program Files/Git/bin/bash.exe",
+                    "C:/Program Files/Git/usr/bin/bash.exe",
+                    _shutil.which("bash") or "",
+                ):
+                    if candidate and os.path.isfile(candidate):
+                        bash_exe = candidate
+                        break
             process = subprocess.Popen(
-                ["bash", script_path],
+                [bash_exe, script_path],
                 cwd=cwd,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,

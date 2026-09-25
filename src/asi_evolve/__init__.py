@@ -7,7 +7,7 @@ Vendored upstream: GAIR-NLP/ASI-Evolve @ fb8a67e (Apache 2.0).
 This wrapper layer: MIT (see LICENSE).
 """
 
-__version__ = "0.1.2"
+__version__ = "0.1.3"
 
 # IMPORTANT: do not eagerly import the vendored package here — it pulls in
 # faiss-cpu, sentence-transformers, torch, numpy and takes ~20s to load.
