@@ -5,6 +5,21 @@ All notable changes to `asi-evolve` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.2] — 2026-09-25
+
+### Fixed
+
+- **Multi-strategy path resolution on Windows.** v0.1.1's cygpath fix
+  converted the eval-script path to `/c/Users/...` form, but on some
+  Windows setups (e.g., folders whose names contain non-ASCII characters
+  or live in paths that Git Bash's `/c/` mount doesn't expose), the
+  converted path resolved to a file Python couldn't see. Now we try three
+  strategies in order: (1) `cygpath -u` if available AND the result
+  resolves, (2) forward-slash Windows form (`C:/Users/foo/eval.sh`), (3)
+  strip the `\\?\` extended-length prefix that `Path.resolve()` adds on
+  Windows. The framework now finds the eval script in every common
+  Windows layout.
+
 ## [0.1.1] — 2026-09-25
 
 ### Fixed

@@ -117,17 +117,45 @@ class Engineer(BaseAgent):
         """Run the benchmark evaluator with timeout handling."""
         process = None
         try:
-            # On Windows + Git Bash (MSYS), a path like
-            # `C:\Users\foo\eval.sh` is silently mangled to `CUsersfooeval.sh`
-            # because MSYS strips drive-letter colons. Convert it to a true
-            # POSIX path (`/c/Users/foo/eval.sh`) via `cygpath -u` first.
-            # Git Bash ships `cygpath` so this is portable.
+            # On Windows, the path passed to bash needs to be in a form
+            # bash can resolve. Three options to try, in order:
+            # 1. cygpath -u -> POSIX form (/c/Users/foo/eval.sh) — works
+            #    for Git Bash. But some Windows folders have non-ASCII
+            #    chars in their names (e.g. "asi-samples" with a Unicode
+            #    hyphen), and the POSIX mount may not see them.
+            # 2. Forward-slash Windows form (C:/Users/foo/eval.sh) —
+            #    Windows Python's os.path.isfile resolves this fine,
+            #    and Git Bash also accepts it.
+            # 3. Original backslash form (C:\Users\foo\eval.sh) —
+            #    works only if bash happens to be Windows-native bash
+            #    or if the framework's Popen inherits the Windows env.
+            #
+            # We try (1) if cygpath is available AND the converted
+            # path resolves. Otherwise fall back to (2). The original
+            # (3) is the last resort and almost never works.
             if os.name == "nt":
                 import shutil
+                # Try cygpath first
                 if shutil.which("cygpath"):
-                    script_path = subprocess.check_output(
-                        ["cygpath", "-u", script_path], text=True
-                    ).strip()
+                    try:
+                        converted = subprocess.check_output(
+                            ["cygpath", "-u", script_path], text=True
+                        ).strip()
+                        if os.path.isfile(converted):
+                            script_path = converted
+                    except Exception:
+                        pass
+                # If cygpath didn't yield a valid file, try forward slashes
+                if not os.path.isfile(script_path):
+                    alt = script_path.replace("\\", "/")
+                    if os.path.isfile(alt):
+                        script_path = alt
+                # If still not, try without the leading \\?\ prefix that
+                # Path.resolve() sometimes adds on Windows
+                if not os.path.isfile(script_path) and script_path.startswith("\\\\?\\\\"):
+                    alt = script_path[4:]
+                    if os.path.isfile(alt):
+                        script_path = alt
 
             process = subprocess.Popen(
                 ["bash", script_path],
