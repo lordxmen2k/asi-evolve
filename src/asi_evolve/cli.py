@@ -105,7 +105,8 @@ Examples:
     parser.add_argument(
         "--api-key", "-k",
         type=str, default=None,
-        help="API key. Defaults to the MINIMAX_API_KEY env var (or provider-specific).",
+        help="API key. Defaults to the <PROVIDER>_API_KEY env var (e.g. "
+             "MINIMAX_API_KEY, OPENAI_API_KEY, ANTHROPIC_API_KEY).",
     )
     parser.add_argument(
         "--model", "-m",
