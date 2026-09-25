@@ -13,6 +13,8 @@ import os
 import sys
 from pathlib import Path
 
+import asi_evolve
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(
@@ -35,6 +37,13 @@ Examples:
           --problem ./problem.md --initial ./baseline.py \\
           --evaluator ./eval.py --thinking-effort-high
         """,
+    )
+
+    # --- Version (works without required args) ---
+    parser.add_argument(
+        "--version", "-V",
+        action="version",
+        version=f"asi-evolve {asi_evolve.__version__}",
     )
 
     # --- Required: problem + initial + evaluator ---
