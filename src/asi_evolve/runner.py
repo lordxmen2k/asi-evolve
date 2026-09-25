@@ -94,36 +94,11 @@ def build_experiment_folder(
     # evaluator.py
     _copy_text_file(evaluator, exp_dir / "evaluator.py")
 
-    # init_cognition.py - either copy provided, or auto-generate a stub
-    if cognition is not None:
-        target_init = exp_dir / "init_cognition.py"
-        # The provided file may or may not actually be a script — many
-        # users will just pass a paper.md. We accept either.
-        if str(cognition).endswith(".py"):
-            _copy_text_file(cognition, target_init)
-        else:
-            # Auto-wrap a non-Python cognition file into a stub init script
-            target_init.write_text(
-                _make_cognition_init_stub(cognition)
-            )
-    else:
-        # No cognition supplied — use a minimal stub
-        (exp_dir / "init_cognition.py").write_text(
-            "from pathlib import Path\n"
-            "from asi_evolve._vendor.ASI_Evolve.cognition import Cognition\n"
-            "from asi_evolve._vendor.ASI_Evolve.utils.structures import CognitionItem\n\n"
-            "def init_cognition(storage_dir: str):\n"
-            "    cog = Cognition(storage_dir=storage_dir)\n"
-            "    cog.add(CognitionItem(\n"
-            "        content='No prior domain knowledge provided.',\n"
-            "        source='user'\n"
-            "    ))\n"
-            "    cog._save()\n"
-            "    return cog\n\n"
-            "if __name__ == '__main__':\n"
-            "    cog = init_cognition('./cognition_data')\n"
-            "    print(f'Loaded {len(cog)} cognition items')\n"
-        )
+    # NOTE: init_cognition.py is no longer generated here. Upstream's
+    # `Cognition` is populated by the user running `python init_cognition.py`
+    # manually — and they almost never did. The wrapper now calls
+    # `Runner._populate_cognition_store()` to do the same work in-process,
+    # so the store is ready by the time Pipeline() is built.
 
     # eval.sh — wrapper around evaluator.py
     if eval_script is None:
@@ -288,7 +263,49 @@ def _extract_program_interface(initial_program: Path) -> str:
     return "\n".join(lines)
 
 
-from asi_evolve._cognition_init_stub_template import _make_cognition_init_stub
+def _chunk_cognition_text(text: str, source_name: str = "") -> list[tuple[str, str]]:
+    """Chunk a domain-knowledge text into fine-grained retrieval items.
+
+    Splits on markdown headings first; for sections longer than ~1500
+    characters (e.g. a single heading + N numbered rules), falls back to
+    a numbered-list split so each rule becomes its own retrievable item.
+    Last-resort is the whole file as one chunk so the store always has
+    SOMETHING to search against.
+    """
+    import re
+    sections = re.split(r"\n(?=#{1,6} )", text)
+    out: list[tuple[str, str]] = []
+    for sec in sections:
+        sec = sec.strip()
+        if not sec:
+            continue
+        lines = sec.split("\n")
+        title = lines[0].lstrip("# ").strip() if lines and lines[0].startswith("#") else ""
+        body_lines = lines[1:] if title else lines
+        body = "\n".join(l for l in body_lines if l.strip()).strip()
+        if not body:
+            continue
+        # Try numbered-list split FIRST regardless of body length. If the
+        # body is one heading + N numbered rules (a common domain-knowledge
+        # shape), each rule should be its own retrievable item.
+        numbered = re.split(r"\n(?=\d+\.\s)", body)
+        if len(numbered) > 1:
+            for p in numbered:
+                p = p.strip()
+                if p and len(p) > 50:
+                    out.append(((title or "") + " (item)", p))
+            continue
+        if len(body) <= 1500:
+            out.append((title, body))
+            continue
+        # Body is big with no numbered structure — split on paragraph breaks.
+        paras = [p.strip() for p in re.split(r"\n\n+", body) if p.strip()]
+        for p in paras:
+            if len(p) > 100:
+                out.append((title, p))
+    if not out:
+        out.append(("", text.strip()))
+    return out
 
 
 def build_config(
@@ -646,6 +663,37 @@ class Runner:
         self.opts = options
         self._stop_requested = False
 
+    def _populate_cognition_store(self, exp_dir: Path) -> int:
+        """Read the user's cognition file, chunk it, and seed the
+        ``cognition_data/`` directory the framework will load from.
+
+        Replaces the old "generate init_cognition.py + runpy in-process"
+        pattern, which kept failing on Windows with SyntaxErrors and
+        unicode-escape bugs from path interpolation inside the generated
+        source. The real implementation talks to ``Cognition`` directly:
+        instantiate, call ``.reset()`` + ``.add()`` + ``._save()``.
+
+        Returns the number of items added.
+        """
+        if self.opts.cognition is None or not self.opts.cognition.exists():
+            return 0
+        from asi_evolve._vendor.ASI_Evolve.cognition.cognition import Cognition
+        from asi_evolve._vendor.ASI_Evolve.utils.structures import CognitionItem
+
+        text = Path(self.opts.cognition).read_text(encoding="utf-8")
+        chunks = _chunk_cognition_text(text, source_name=self.opts.cognition.stem)
+
+        cog = Cognition(storage_dir=exp_dir / "cognition_data")
+        cog.reset()
+        for i, (title, body) in enumerate(chunks):
+            cog.add(CognitionItem(
+                content=body,
+                source=self.opts.cognition.stem,
+                metadata={"chunk_index": i, "title": title},
+            ))
+        cog._save()
+        return len(chunks)
+
     def request_stop(self) -> None:
         """Set the soft-stop flag. The current round will finish, then the loop exits."""
         self._stop_requested = True
@@ -801,77 +849,40 @@ class Runner:
         from asi_evolve._vendor.ASI_Evolve.pipeline import Pipeline as _Pipeline
         _Pipeline._asi_evolve_override_base_dir = str(exp_dir.parent.resolve())
 
-        # 7. Construct the vendored Pipeline (lazy import — heavy transitive deps)
+        # 7. Populate the cognition store BEFORE Pipeline construction.
+        # Pipeline.__init__ instantiates Cognition() which calls _load()
+        # once on disk state — so we write the JSON + FAISS files first,
+        # then Pipeline picks them up. No stub script, no runpy, no
+        # in-process execution; the wrapper talks to Cognition() the
+        # same way the framework does.
+        cognition_count = 0
+        if self.opts.cognition is not None and self.opts.cognition.exists():
+            try:
+                cognition_count = self._populate_cognition_store(exp_dir)
+                if cognition_count:
+                    print(
+                        f"[asi-evolve] cognition: populated {cognition_count} items "
+                        f"from {self.opts.cognition.name}",
+                        file=sys.stderr, flush=True,
+                    )
+            except Exception as e:
+                print(
+                    f"[asi-evolve] WARN: cognition population failed: {type(e).__name__}: {e}",
+                    file=sys.stderr, flush=True,
+                )
+
+        # 7a. Construct the vendored Pipeline (lazy import — heavy deps)
         pipeline = _Pipeline(
             config_path=str(config_path),
             experiment_name=self.opts.name,
         )
 
-        # 7-alt. Auto-execute init_cognition.py AFTER Pipeline construction.
-        # Pipeline.__init__ calls Cognition._load() once, so the store
-        # must be populated AFTER, then we reload so the in-memory instance
-        # sees the new items (otherwise 'Retrieved 0 cognition items' forever).
-        init_script = exp_dir / "init_cognition.py"
-        if init_script.exists():
-            try:
-                import runpy
-                cognition_data_dir = str(exp_dir / "cognition_data")
-                runpy.run_path(
-                    str(init_script),
-                    run_name="__main__",
-                    init_globals={"_STORAGE_DIR": cognition_data_dir},
-                )
-                print(
-                    f"[asi-evolve] cognition: initialized from {init_script.name}",
-                    file=sys.stderr, flush=True,
-                )
-                # Reload so the in-memory Cognition sees the new items.
-                # Note: Cognition._load() re-populates `self.items` from
-                # JSON but does NOT refresh the FAISS index — that was built
-                # when Pipeline.__init__ ran and the file didn't exist yet.
-                # We need to rebuild the FAISS vectors. We do this manually
-                # rather than calling .add() because .add() generates new
-                # IDs and would create duplicate entries. Instead, we
-                # re-embed each loaded item and push into FAISS using its
-                # existing str_to_int mapping.
-                cog = pipeline.cognition
-                cog._load()  # re-populate self.items from the JSON the stub just wrote
-                cog.faiss.reset()
-                for item_id, item in list(cog.items.items()):
-                    if not item.content:
-                        continue
-                    int_id = cog.str_to_int.get(item_id)
-                    if int_id is None:
-                        continue
-                    vector = cog.embedding.encode(item.content)
-                    cog.faiss.add(int_id, vector)
-                cog.faiss.save()
-                print(
-                    f"[asi-evolve] cognition: re-indexed {len(cog.items)} items in FAISS",
-                    file=sys.stderr, flush=True,
-                )
-            except SystemExit as e:
-                if e.code not in (None, 0):
-                    print(
-                        f"[asi-evolve] WARN: init_cognition.py exited {e.code}\n"
-                        f"  Continuing with empty cognition store. To seed manually:\n"
-                        f"  python {init_script}",
-                        file=sys.stderr, flush=True,
-                    )
-            except Exception as e:
-                print(
-                    f"[asi-evolve] WARN: init_cognition.py failed to run: {type(e).__name__}: {e}",
-                    file=sys.stderr, flush=True,
-                )
-
-        # 7b. Patch Pipeline.run_step to fall back when the upstream search
-        # returns nothing. Two failure modes hit in practice:
-        #   1. Empty query: the initial node has no analysis/motivation
-        #      yet (Analyzer hasn't run), so search("") returns 0.
-        #   2. Low-score filter: score_threshold=0.3 (wrapper default) is
-        #      too aggressive for short LLM outputs.
-        # Patch `cognition.search` to retry with a non-empty query and a
-        # permissive threshold when the first attempt returns nothing.
+        # 7b. Patch Pipeline.run_step so cognition retrieval never returns 0
+        # for legitimate queries. The upstream loop searches with
+        # `node.analysis or node.motivation` and applies score_threshold=0.3
+        # — both can drop to 0 items per round. Wrap search() with
+        # fallbacks: (1) no-threshold same-query, (2) problem-text, (3)
+        # generic keywords. The store itself is already populated above.
         problem_text = ""
         try:
             problem_md = exp_dir / "input.md"
@@ -886,18 +897,17 @@ class Runner:
             original_search = pipeline.cognition.search
 
             def search_with_fallback(query, top_k=None):
-                # First attempt: original upstream search (threshold applied)
                 items = original_search(query, top_k)
                 if items:
                     return items
-                # Second attempt: same query, NO threshold (let top_k through)
                 try:
-                    items = pipeline.cognition.retrieve(query, top_k=top_k, score_threshold=None)
+                    items = pipeline.cognition.retrieve(
+                        query, top_k=top_k, score_threshold=None
+                    )
                 except Exception:
                     items = []
                 if items:
                     return items
-                # Third attempt: fall back to problem text or generic keywords
                 for fallback in (problem_text, "scheduler memory latency priority budget"):
                     if not fallback or not fallback.strip():
                         continue
@@ -914,7 +924,7 @@ class Runner:
 
         pipeline.run_step = patched_run_step
 
-        # 7a. Apply v0.1.4 resilience knobs to the pipeline's shared LLMClient.
+        # 7c. Apply v0.1.4 resilience knobs to the pipeline's shared LLMClient.
         # All agents (researcher, manager, engineer, analyzer) share the same
         # `pipeline.llm` instance, so one config wiring covers every call.
         from asi_evolve._vendor.ASI_Evolve.utils.llm import CircuitBreakerTripped

@@ -337,8 +337,8 @@ def test_e2e_eval_error_shortener(work_dir):
 
 
 def test_e2e_cognition_chunking(work_dir):
-    """init_cognition.py stub chunks markdown into multiple items."""
-    from asi_evolve.runner import _make_cognition_init_stub
+    """_chunk_cognition_text() splits markdown into multiple items."""
+    from asi_evolve.runner import _chunk_cognition_text
     cog = work_dir / "curriculum.md"
     cog.write_text(
         "# Background\n"
@@ -348,10 +348,11 @@ def test_e2e_cognition_chunking(work_dir):
         "## Section B\n"
         "Second detail line.\n"
     )
-    stub = _make_cognition_init_stub(cog)
-    compile(stub, "<stub>", "exec")
-    assert "_chunks" in stub
-    assert "cog.reset()" in stub
+    chunks = _chunk_cognition_text(cog.read_text(encoding="utf-8"))
+    assert len(chunks) >= 3, f"expected >=3 chunks, got {len(chunks)}"
+    titles = [t for t, _ in chunks]
+    assert "Section A" in titles
+    assert "Section B" in titles
 
 
 def test_e2e_connection_classifier(work_dir):
