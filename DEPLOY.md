@@ -12,54 +12,41 @@ pattern: the sandbox builds the artifacts; you (`twine upload`) ship them.
 
 ## Step 1: Get a clean wheel + sdist
 
+Always work from inside a venv — the same workflow PyPI users follow:
+
 ```bash
-# From a fresh checkout of the repo
-pip install build twine
-python -m build            # builds dist/asi_evolve-X.Y.Z-py3-none-any.whl + sdist
+git clone https://github.com/lordxmen2k/asi-evolve.git
+cd asi-evolve
+
+python -m venv .venv
+source .venv/bin/activate                # Git Bash / Linux / macOS
+.venv\Scripts\activate                   # cmd.exe
+
+pip install --upgrade build twine
+python -m build                          # builds dist/asi_evolve-X.Y.Z-py3-none-any.whl + sdist
 ```
 
 This produces:
 - `dist/asi_evolve-0.1.4-py3-none-any.whl` (~223 KB)
 - `dist/asi_evolve-0.1.4.tar.gz` (~252 KB)
 
-**For Windows developers with multiple Python installs**, use the helper
-scripts in the repo root instead of raw `python -m build`:
-
-```bash
-./install.sh            # Git Bash / Linux / macOS
-install.bat             # cmd.exe / Windows
-```
-
-The helper scripts:
-1. Locate the active Python via `which python` (or `where python` on Windows)
-2. Build the wheel via `python -m build --no-isolation`
-3. Install via `python -m pip install --force-reinstall --no-user <wheel>`
-4. Verify with `python -m asi_evolve --version`
-
-The `--no-user` flag is critical on Windows when system site-packages is
-read-only — pip silently falls back to the user-site
-(`C:\Users\<you>\AppData\Roaming\Python\Python314\Scripts\`) without it,
-which isn't on PATH. The script always passes `--no-user` so this never
-happens.
-
-Build will NOT print deprecation warnings on modern setuptools (>=77) if
-you've removed the `License :: OSI Approved` classifier and use `license =
-"MIT"` (SPDX string) in `pyproject.toml`. v0.1.4 is already configured this
-way.
+Build will NOT print deprecation warnings on modern setuptools (>=77) —
+v0.1.4 uses `license = "MIT"` (SPDX string) in `pyproject.toml`, not the
+deprecated `License :: OSI Approved` classifier.
 
 ## Step 2: Verify the wheel locally
 
 ```bash
-# Create a fresh venv to test the wheel without polluting your env
+# Same venv workflow — verify in a fresh one to catch install bugs
 python -m venv /tmp/asi-eval-venv
-/tmp/asi-eval-venv/bin/pip install --no-user dist/asi_evolve-0.1.4-py3-none-any.whl
-/tmp/asi-eval-venv/bin/asi-run --version
-/tmp/asi-eval-venv/bin/python -m asi_evolve --version
+source /tmp/asi-eval-venv/bin/activate    # or /tmp/asi-eval-venv/Scripts/activate on Windows
+
+pip install ./dist/asi_evolve-0.1.4-py3-none-any.whl
+asi-run --version
+python -m asi_evolve --version
 ```
 
-Both should print `asi-evolve 0.1.4`. If `asi-run` says "command not
-found" but `python -m asi_evolve` works, your pip fell back to the user-site
-— re-install with `--no-user`.
+Both should print `asi-evolve 0.1.4`.
 
 Verify `asi-run --help` mentions:
 - `--problem`, `--initial`, `--evaluator`
@@ -136,18 +123,19 @@ already exists.
 2. Confirm the version you uploaded is the latest.
 3. Check the README renders correctly (PyPI uses the long_description from
    `pyproject.toml` or `README.md` — make sure both match what you expect).
-4. Install from a fresh machine:
+4. Install from a fresh machine — the README's recommended workflow:
    ```bash
-   pip install --no-user asi-evolve
-   asi-run --version                       # should print "asi-evolve 0.1.4"
-   python -m asi_evolve --version          # same
-   asi-run --help                          # lists all 19 providers + flags
+   python -m venv /tmp/asi-pypi-test
+   source /tmp/asi-pypi-test/bin/activate    # or /tmp/asi-pypi-test/Scripts/activate
+   pip install --upgrade asi-evolve
+   asi-run --version                        # should print "asi-evolve 0.1.4"
+   python -m asi_evolve --version           # same
+   asi-run --help                           # lists all 19 providers + flags
    ```
 
 If `asi-run --version` returns "command not found" but
-`python -m asi_evolve --version` works, the user installed without
-`--no-user` and the entry point landed in the user-site. Re-install with
-`pip install --no-user --force-reinstall asi-evolve`.
+`python -m asi_evolve --version` works, the user forgot to activate the
+venv. Re-activate and retry.
 
 ## Step 7: Tag the release on GitHub
 

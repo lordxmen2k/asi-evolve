@@ -30,41 +30,40 @@ In one round the loop improved the circle-packing score from `0.9598` to `2.2301
 
 ## Install
 
-asi-evolve is on PyPI. Standard install:
-
 ```bash
-pip install asi-evolve
+# Create a fresh venv (Windows + Git Bash / Linux / macOS)
+python -m venv .venv
+
+# Activate it
+source .venv/bin/activate                # Git Bash / Linux / macOS
+.venv\Scripts\activate                   # cmd.exe
+
+# Install asi-evolve from PyPI
+pip install --upgrade asi-evolve
+
+# Verify
+asi-run --version
+# asi-evolve 0.1.4
 ```
 
-Requires Python 3.10+.
+Requires Python 3.10+ on the host that creates the venv.
 
-> **If `pip install` lands scripts in a directory not on PATH** (you see
-> `WARNING: The script X.exe is installed in '...\AppData\Roaming\Python\...'
-> which is not on PATH`), your pip fell back to the user-site install
-> because system site-packages was read-only. Add `--no-user` to your
-> install command:
->
-> ```bash
-> pip install --no-user asi-evolve
-> ```
->
-> This puts the entry point (`asi-run.exe`) in your active Python's
-> `Scripts\` directory instead of the user-site. Or use `python -m pip
-> install --user false asi-evolve` to disable user-site globally.
-> See **FAQ — pip keeps installing to user-site** below for the full
-> explanation.
+That's the whole install. The venv owns everything: its `pip`, its
+`python`, its `asi-run.exe`. When the venv is active, `pip install`
+lands in `.venv/lib/.../site-packages` and the entry point lands in
+`.venv/Scripts/asi-run.exe` — both on PATH, no fallback, no surprises.
 
-After install, both `asi-run` (console script) and `python -m asi_evolve`
-work — they accept identical flags.
-
-```bash
-asi-run --version                      # asi-evolve 0.1.4
-python -m asi_evolve --version         # asi-evolve 0.1.4 (always uses the active Python)
-```
+If you don't have a usable Python on your machine, install one first
+[from python.org](https://www.python.org/downloads/) or via your package
+manager. Python 3.11+ is recommended (3.10 works; 3.12+ untested but
+should be fine).
 
 ## The shortest possible workflow
 
 ```bash
+# 0. (Once per machine) create a venv with asi-evolve installed:
+python -m venv .venv && source .venv/bin/activate && pip install --upgrade asi-evolve
+
 # 1. Set your API key
 export MINIMAX_API_KEY=sk-...    # recommended default
 # or: export OPENAI_API_KEY=sk-...
@@ -84,44 +83,22 @@ asi-run --serve --port 5000 --problem problem.md --initial ./initial_program --e
 
 The full source of all five example files is embedded later in this README — copy any one, save it as a `.py`, and run it end-to-end.
 
-### Installing from source (developer use only)
+### Building from source (contributors only)
 
-> **Not for PyPI users.** The helper scripts in this section only exist in
-> the source repository at https://github.com/lordxmen2k/asi-evolve. If you
-> installed via `pip install asi-evolve` from PyPI, you don't need any of
-> this — you already have a working install.
-
-If you're working from a clone of the repo (developer or contributor workflow):
+Same venv workflow as PyPI users — just clone the repo first:
 
 ```bash
 git clone https://github.com/lordxmen2k/asi-evolve.git
 cd asi-evolve
 
-# Git Bash / Linux / macOS — builds the wheel and installs via
-# `python -m pip install --no-user ...` so it always lands in the
-# active Python's site-packages, not the user-site fallback.
-./install.sh
+python -m venv .venv
+source .venv/bin/activate                # Git Bash / Linux / macOS
+.venv\Scripts\activate                   # cmd.exe
 
-# cmd.exe / Windows
-install.bat
+pip install --upgrade build twine
+python -m build
+pip install --force-reinstall dist/asi_evolve-*.whl
 ```
-
-What the helper scripts do (same thing, both shells):
-1. Locate the active Python via `which python` (or `where python` on Windows)
-2. Clean any previous `dist/`, `build/`, `*.egg-info/` directories
-3. Build the wheel via `python -m build --no-isolation`
-4. Install via `python -m pip install --force-reinstall --no-user <wheel>`
-5. Verify with `python -m asi_evolve --version`
-
-The `--no-user` flag is critical — without it, pip on a sandboxed Windows
-install (where system site-packages is read-only) silently falls back to
-installing scripts into `C:\Users\<you>\AppData\Roaming\Python\Python314\Scripts\`,
-which is NOT on PATH. The user gets a working `python -m asi_evolve` but a
-broken `asi-run.exe`. The `--no-user` flag prevents this fallback.
-
-**When `install.sh` falls back to `--no-deps`:** if PyPI is unreachable
-(network outage, sandbox without internet), the install still succeeds
-with `--no-deps`. You may need to install dependencies separately if so.
 
 ### Quick test
 
@@ -1873,76 +1850,24 @@ asi-run \
 
 No API key needed for any local server — the wrapper falls back to `"EMPTY"` automatically. For local inference, bump `--max-consecutive-connection-failures` to 5+ (local 70B models can take 30-60s per call, longer than cloud).
 
-**`asi-run` runs the wrong Python / I have multiple Pythons installed.**
-This happens when you have multiple Python installs (e.g. system 3.14 at `C:\Python314\` and a venv 3.11) and `pip install` lands the wheel in whichever Python `pip` happens to resolve to. The `[project.scripts]` entry point `asi-run.exe` then lives in that Python's `Scripts\` dir, but your shell's `asi-run` may resolve to a different Python's `.exe`.
+**Why a venv? Why not `pip install asi-evolve` straight into my system Python?**
+If you have one Python on your machine and your `pip install` lands scripts on PATH cleanly, you don't need a venv — just `pip install --upgrade asi-evolve` and go.
 
-**The foolproof fix — use `python -m asi_evolve` instead.** This always uses whichever Python you actually invoke, regardless of which `pip` or `asi-run.exe` is on PATH:
-
-```bash
-# Use the Python you MEAN to use:
-python -m asi_evolve --version                # exit 0 with version
-python -m asi_evolve --problem ... --initial ... --evaluator ...
-
-# If you have multiple Pythons, pick explicitly:
-C:/Python314/python.exe -m asi_evolve --version
-/g/work/asi-evolve/asi-evolve/.venv/Scripts/python.exe -m asi_evolve --version
-```
-
-**For reinstalling into the right Python**, use `python -m pip install` so pip goes to the same Python:
+But if you have multiple Python installs (system 3.14 + a 3.11 venv + MSYS Python + …), `pip install` tends to land in whichever Python's `pip` happens to be first on PATH. The venv gives you a private Python whose `pip`, `python`, and `Scripts\` are all owned by that venv — `pip install` always lands in the venv's site-packages, the `asi-run.exe` always lands in the venv's `Scripts\` (which is on PATH while the venv is active), and nothing leaks into system Python.
 
 ```bash
-# Always use `python -m pip` so pip targets the current Python:
-python -m pip install --force-reinstall ./dist/asi_evolve-0.1.4-py3-none-any.whl
-python -m asi_evolve --version        # confirm 0.1.4
+# One-time per project:
+python -m venv .venv
+source .venv/bin/activate    # Git Bash / Linux / macOS
+.venv\Scripts\activate       # cmd.exe
+pip install --upgrade asi-evolve
+
+# Now `asi-run` works:
+asi-run --version
+# asi-evolve 0.1.4
 ```
 
-**Or use the helper script** — it handles everything:
-
-```bash
-./install.sh            # Git Bash / Linux / macOS
-install.bat             # cmd.exe / Windows
-```
-
-The helper builds the wheel and installs via `python -m pip install --no-user`
-so it always lands in the active Python's site-packages, never the user-site
-fallback (see next FAQ entry).
-
-**pip keeps installing to user-site (`C:\Users\<you>\AppData\Roaming\Python\Python314\`).**
-You'll know this is happening when `pip install` produces a first line like:
-
-```
-Defaulting to user installation because normal site-packages is not writeable
-```
-
-followed by `WARNING: The script asi-run.exe is installed in '...\AppData\Roaming\Python\Python314\Scripts\' which is not on PATH.` for every dependency.
-
-**Why this happens:** when system site-packages (`C:\Python314\Lib\site-packages\`) is read-only, pip falls back to the **user site** as a fallback install location. The user site is `C:\Users\<you>\AppData\Roaming\Python\Python314\Scripts\` — a directory that isn't on PATH, so the `asi-run.exe` it installs there is invisible to your shell.
-
-**The fix — pass `--no-user` to pip.** This tells pip to never fall back to the user-site:
-
-```bash
-# Standard PyPI install with --no-user
-pip install --no-user asi-evolve
-
-# Or with explicit Python:
-python -m pip install --no-user asi-evolve
-```
-
-Or disable user-site globally so you never hit this:
-
-```bash
-# One-time, machine-wide config:
-pip config set global.user false
-```
-
-After this, `pip install asi-evolve` puts `asi-run.exe` in your active
-Python's `Scripts\` directory (the one on PATH) instead of the user-site
-fallback.
-
-**Why this matters:** without `--no-user`, you can `pip install asi-evolve` successfully and `python -m asi_evolve` works fine, but typing `asi-run` returns "command not found" because the script is in a non-PATH directory. This is a pip behavior, not an asi-evolve bug — but it's confusing, so the wrapper's `install.sh`/`install.bat` scripts always pass `--no-user` for you.
-
-**I'm a developer working from a clone of the repo.** Where are the install scripts?
-The `install.sh` (Git Bash / Linux / macOS) and `install.bat` (cmd.exe / Windows) scripts live in the repo root at https://github.com/lordxmen2k/asi-evolve. They are NOT in the PyPI wheel — they're only useful when building from source. PyPI users don't need them; just `pip install asi-evolve` (preferably with `--no-user`).
+Deactivate with `deactivate` when you're done.
 
 # License
 

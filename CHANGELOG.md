@@ -62,10 +62,6 @@
   invoke, so it's the foolproof way to run the CLI when PATH has shadow
   Pythons. Both invocations accept identical flags.
 
-- **`install.sh` / `install.bat` helper scripts** that build the wheel
-  and install it via `python -m pip` so it always lands in the active
-  Python. No "which pip" / venv-activation dance required.
-
 ### Changed
 
 - **Plateau counter now ticks on failed steps too.** A round where
