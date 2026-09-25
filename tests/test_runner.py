@@ -840,3 +840,170 @@ class TestMakeCognitionInitStub:
         titles = [c[0] for c in chunks]
         assert "A" in titles
         assert "B" in titles
+
+
+class TestInitCognitionStubEncoding:
+    """The auto-generated init_cognition.py must be valid Python on
+    Windows with cp1252 default encoding. Two requirements:
+    (1) declare UTF-8 encoding on line 1
+    (2) contain only ASCII characters in the source
+    """
+
+    def test_stub_has_encoding_declaration(self, tmp_path):
+        from asi_evolve.runner import _make_cognition_init_stub
+        cog = tmp_path / "x.md"
+        cog.write_text("# Top\nintro\n")
+        stub = _make_cognition_init_stub(cog)
+        first_line = stub.split("\n", 1)[0]
+        assert "coding" in first_line, f"first line must declare encoding, got: {first_line!r}"
+        assert "utf-8" in first_line.lower(), f"encoding must be utf-8, got: {first_line!r}"
+
+    def test_stub_is_pure_ascii(self, tmp_path):
+        from asi_evolve.runner import _make_cognition_init_stub
+        cog = tmp_path / "x.md"
+        cog.write_text("# Top\nintro\n\n## A\nbody a\n")
+        stub = _make_cognition_init_stub(cog)
+        non_ascii = [(i, c) for i, c in enumerate(stub) if ord(c) > 127]
+        assert not non_ascii, f"stub has non-ASCII chars: {non_ascii[:5]}"
+
+    def test_stub_compiles_and_loads(self, tmp_path):
+        """End-to-end: actually compile + exec the stub, populate a Cognition
+        store. On Windows cp1252, no SyntaxError before encoding declaration."""
+        from asi_evolve.runner import _make_cognition_init_stub
+        cog = tmp_path / "x.md"
+        cog.write_text("# Top\nintro\n\n## A\nbody a\n\n## B\nbody b\n")
+        stub = _make_cognition_init_stub(cog)
+
+        # Compile (this is what fails with SyntaxError on Windows without encoding decl)
+        code = compile(stub, "<stub>", "exec")
+        assert code is not None
+
+        # Execute in a controlled namespace to make sure it parses + imports
+        ns: dict = {"__name__": "__not_main__", "__file__": str(tmp_path / "init.py")}
+        exec(code, ns)
+        assert "_chunks" in ns, "stub should expose _chunks function"
+        assert "init_cognition" in ns, "stub should expose init_cognition function"
+        # cog.reset() should be in the stub
+        assert "cog.reset()" in stub
+
+
+class TestInitCognitionStubEncoding:
+    """The auto-generated init_cognition.py must be valid Python on
+    Windows with cp1252 default encoding. Two requirements:
+    (1) declare UTF-8 encoding on line 1
+    (2) contain only ASCII characters in the source
+    """
+
+    def test_stub_has_encoding_declaration(self, tmp_path):
+        from asi_evolve.runner import _make_cognition_init_stub
+        cog = tmp_path / "x.md"
+        cog.write_text("# Top\nintro\n")
+        stub = _make_cognition_init_stub(cog)
+        first_line = stub.split("\n", 1)[0]
+        assert "coding" in first_line, f"first line must declare encoding, got: {first_line!r}"
+        assert "utf-8" in first_line.lower(), f"encoding must be utf-8, got: {first_line!r}"
+
+    def test_stub_is_pure_ascii(self, tmp_path):
+        from asi_evolve.runner import _make_cognition_init_stub
+        cog = tmp_path / "x.md"
+        cog.write_text("# Top\nintro\n\n## A\nbody a\n")
+        stub = _make_cognition_init_stub(cog)
+        non_ascii = [(i, c) for i, c in enumerate(stub) if ord(c) > 127]
+        assert not non_ascii, f"stub has non-ASCII chars: {non_ascii[:5]}"
+
+    def test_stub_compiles_and_loads(self, tmp_path):
+        """End-to-end: actually compile + exec the stub, populate a Cognition
+        store. On Windows cp1252, no SyntaxError before encoding declaration."""
+        from asi_evolve.runner import _make_cognition_init_stub
+        cog = tmp_path / "x.md"
+        cog.write_text("# Top\nintro\n\n## A\nbody a\n\n## B\nbody b\n")
+        stub = _make_cognition_init_stub(cog)
+        code = compile(stub, "<stub>", "exec")
+        assert code is not None
+        ns: dict = {"__name__": "__not_main__", "__file__": str(tmp_path / "init.py")}
+        exec(code, ns)
+        assert "_chunks" in ns
+        assert "init_cognition" in ns
+        assert "cog.reset()" in stub
+
+
+class TestCognitionAutoRun:
+    """Runner.run() must auto-execute init_cognition.py before building
+    the Pipeline so the cognition store is populated. Without this, the
+    run loops with 'Retrieved 0 cognition items' every round.
+    """
+
+    def test_runner_pops_cognition_store(self, tmp_path):
+        """End-to-end: build experiment dir + auto-run init_cognition.py
+        exactly the way Runner.run() does now, confirm cognition: K items
+        populated (K > 0) AND the framework's retrieval returns items.
+        """
+        import subprocess
+        from pathlib import Path
+        from asi_evolve.runner import build_experiment_folder, _make_cognition_init_stub
+        from asi_evolve._vendor.ASI_Evolve.cognition.cognition import Cognition
+
+        VENDORED = Path("src/asi_evolve/_vendor/ASI_Evolve/experiments/circle_packing_demo")
+        assert VENDORED.exists()
+
+        # Write a cognition.md with several headings → multiple chunks
+        cog = tmp_path / "cognition.md"
+        cog.write_text(
+            "# Background\n"
+            "Hexagonal close-packing achieves densest circle packings.\n\n"
+            "## Section A\n"
+            "Edge effects reduce density. Place larger circles at corners.\n\n"
+            "## Section B\n"
+            "LP solvers (scipy.optimize.linprog with HiGHS) compute optimal radii.\n\n"
+            "## Section C\n"
+            "Differential evolution searches over centers.\n"
+        )
+        output_dir = tmp_path / "runs"
+
+        # Generate the stub the same way Runner does
+        exp_dir = build_experiment_folder(
+            name="cog_auto_test",
+            base_dir=output_dir,
+            problem=VENDORED / "input.md",
+            initial_program=VENDORED / "initial_program",
+            evaluator=VENDORED / "evaluator.py",
+            cognition=cog,
+            eval_script=VENDORED / "eval.sh",
+        )
+        init_script = exp_dir / "init_cognition.py"
+        assert init_script.exists(), f"init_cognition.py was not generated in {exp_dir}"
+
+        # Stub must be ASCII + UTF-8 declared (Windows compatibility)
+        stub_src = init_script.read_text(encoding="ascii", errors="strict")
+        non_ascii = [(i, c) for i, c in enumerate(stub_src) if ord(c) > 127]
+        assert not non_ascii, f"stub has non-ASCII chars: {non_ascii[:5]}"
+        assert stub_src.split("\n", 1)[0].startswith("# -*-"), \
+            "stub must declare encoding on first line"
+
+        # Run it as a subprocess (what Runner.run() now does)
+        proc = subprocess.run(
+            ["python", str(init_script)],
+            cwd=str(exp_dir),
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert proc.returncode == 0, f"init_cognition.py failed: {proc.stderr}"
+        assert "Loaded" in proc.stdout, f"expected 'Loaded N cognition items', got: {proc.stdout!r}"
+        # Should have populated the store (>=3 chunks for 3 ## + 1 # headings)
+        assert "Loaded 0" not in proc.stdout, f"cognition store stayed empty: {proc.stdout!r}"
+        items_count = int(proc.stdout.strip().split()[1])
+        assert items_count >= 3, f"expected >=3 chunks, got {items_count}: {proc.stdout!r}"
+
+        # Now the critical test: actually load Cognition and search.
+        # This proves downstream retrieval will return > 0 items per round.
+        cog_store = Cognition(storage_dir=exp_dir / "cognition_data")
+        retrieved = cog_store.search(
+            "How do LP solvers compute optimal radii for circle packing?",
+            top_k=3,
+        )
+        assert len(retrieved) >= 1, (
+            f"retrieval returned 0 items even after init_cognition.py populated the store. "
+            f"This is the EXACT bug the user reported ('Retrieved 0 cognition items'). "
+            f"retrieved={retrieved}"
+        )

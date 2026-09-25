@@ -1,0 +1,64 @@
+{
+  "base_url": "https://api.minimax.io/v1",
+  "results": [
+    {
+      "name": "minimal-completion",
+      "status": 503,
+      "elapsed_s": 0.07078433036804199,
+      "ok": false,
+      "body_preview": "DNS cache overflow"
+    },
+    {
+      "name": "param-reasoning_effort",
+      "status": 401,
+      "elapsed_s": 0.06251263618469238,
+      "ok": false,
+      "body_preview": "{\"type\":\"error\",\"error\":{\"type\":\"authorized_error\",\"message\":\"invalid api key (2049)\",\"http_code\":\"401\"},\"request_id\":\"0705e85b61f09c2e8e55bfa51e51d732\"}"
+    },
+    {
+      "name": "param-thinking_effort",
+      "status": 401,
+      "elapsed_s": 0.04452848434448242,
+      "ok": false,
+      "body_preview": "{\"type\":\"error\",\"error\":{\"type\":\"authorized_error\",\"message\":\"invalid api key (2049)\",\"http_code\":\"401\"},\"request_id\":\"0705e85c9efe725c41a58096703bd1c4\"}"
+    },
+    {
+      "name": "param-reasoning",
+      "status": 401,
+      "elapsed_s": 0.0490725040435791,
+      "ok": false,
+      "body_preview": "{\"type\":\"error\",\"error\":{\"type\":\"authorized_error\",\"message\":\"invalid api key (2049)\",\"http_code\":\"401\"},\"request_id\":\"0705e85cdfa5f6563bb7baf9890b529d\"}"
+    },
+    {
+      "name": "param-thinking",
+      "status": 401,
+      "elapsed_s": 0.052858829498291016,
+      "ok": false,
+      "body_preview": "{\"type\":\"error\",\"error\":{\"type\":\"authorized_error\",\"message\":\"invalid api key (2049)\",\"http_code\":\"401\"},\"request_id\":\"0705e85c1bd422c7b3daccb998fba40b\"}"
+    },
+    {
+      "name": "param-enable_thinking",
+      "status": 503,
+      "elapsed_s": 0.011055707931518555,
+      "ok": false,
+      "body_preview": "DNS cache overflow"
+    },
+    {
+      "name": "long-thinking",
+      "status": 401,
+      "elapsed_s": 0.06397604942321777,
+      "ok": false,
+      "body_preview": "{\"type\":\"error\",\"error\":{\"type\":\"authorized_error\",\"message\":\"invalid api key (2049)\",\"http_code\":\"401\"},\"request_id\":\"0705e85c83c2b012165e1f0339e17383\"}"
+    },
+    {
+      "name": "long-prompt",
+      "status": 401,
+      "elapsed_s": 0.0837242603302002,
+      "ok": false,
+      "body_preview": "{\"type\":\"error\",\"error\":{\"type\":\"authorized_error\",\"message\":\"invalid api key (2049)\",\"http_code\":\"401\"},\"request_id\":\"0705e85c2795e02cb66f4108287edccc\"}"
+    }
+  ],
+  "latency_min_s": 0.010139226913452148,
+  "latency_max_s": 0.08603525161743164,
+  "latency_median_s": 0.0561521053314209
+}

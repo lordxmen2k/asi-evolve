@@ -279,7 +279,8 @@ def _make_cognition_init_stub(cognition_src: Path) -> str:
     """
     src = Path(cognition_src).resolve()
     return (
-        "\"\"\"Auto-generated init_cognition.py — chunks a text file by\n"
+        "# -*- coding: utf-8 -*-\n"
+        "\"\"\"Auto-generated init_cognition.py - chunks a text file by\n"
         "markdown headings / blank-line-separated paragraphs and adds each\n"
         "chunk as a separate CognitionItem so retrieval is fine-grained.\"\"\"\n"
         "import re\n"
@@ -747,6 +748,42 @@ class Runner:
             cognition=self.opts.cognition,
             eval_script=self.opts.eval_script,
         )
+
+        # 3b. Run init_cognition.py to populate the cognition store.
+        # The framework's Pipeline reads cognition items at start, so we
+        # must populate BEFORE Pipeline() is constructed (which initializes
+        # the cognition FAISS index). Without this step the run sees an
+        # empty store and prints "Retrieved 0 cognition items" every round.
+        init_script = exp_dir / "init_cognition.py"
+        if init_script.exists():
+            try:
+                proc = subprocess.run(
+                    [sys.executable, str(init_script)],
+                    cwd=str(exp_dir),
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                )
+                if proc.returncode == 0:
+                    if proc.stdout.strip():
+                        # The stub prints "Loaded N cognition items from xxx"
+                        print(f"[asi-evolve] cognition: {proc.stdout.strip()}",
+                              file=sys.stderr, flush=True)
+                else:
+                    print(
+                        f"[asi-evolve] WARN: init_cognition.py exited {proc.returncode}\n"
+                        f"  stdout: {proc.stdout}\n  stderr: {proc.stderr}",
+                        file=sys.stderr, flush=True,
+                    )
+            except Exception as e:
+                # Best-effort: don't crash the run if init fails. The user
+                # can re-run it manually.
+                print(
+                    f"[asi-evolve] WARN: init_cognition.py failed to run: {type(e).__name__}: {e}\n"
+                    f"  Continuing with empty cognition store. To seed manually:\n"
+                    f"  python {init_script}",
+                    file=sys.stderr, flush=True,
+                )
 
         # 4. Resolve eval_script to absolute path. The upstream Engineer's
         # `bash <eval_script>` is invoked from a per-step cwd, so relative
