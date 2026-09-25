@@ -1,3 +1,17 @@
+## [0.1.4] — 2026-09-25
+
+### Fixed
+
+- **No more writes to the vendored package tree.** v0.1.0-0.1.3 created a
+  symlink inside `asi_evolve/_vendor/ASI_Evolve/experiments/<name>` pointing
+  at the user's output dir. This made the log messages say "Code written to
+  ...site-packages/asi_evolve/_vendor/..." which looked like the framework
+  was writing inside the installed package. It also failed on system
+  site-packages (read-only) on Windows. v0.1.4 replaces the symlink hack with
+  a class-level attribute override: the upstream `Pipeline.__init__` reads
+  `_asi_evolve_override_base_dir` and writes directly to the user's
+  `--output` dir. The vendored tree is never touched at runtime.
+
 # CHANGELOG
 
 All notable changes to `asi-evolve` will be documented in this file.

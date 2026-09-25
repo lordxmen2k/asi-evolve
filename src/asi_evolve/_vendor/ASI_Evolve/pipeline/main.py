@@ -48,8 +48,17 @@ class Pipeline:
         
         self.config = load_config(config_path=config_path, experiment_name=experiment_name)
         self.config["experiment_name"] = experiment_name
-        
-        base_dir = Path(__file__).parent.parent / "experiments"
+
+        # Allow external code (e.g. asi-evolve wrapper) to override the experiment
+        # base directory via the `_asi_evolve_override_base_dir` class attribute.
+        # This avoids the need to symlink into the vendored package's
+        # `experiments/` directory at runtime — the framework writes directly to
+        # the user's output directory.
+        override = getattr(type(self), "_asi_evolve_override_base_dir", None)
+        if override:
+            base_dir = Path(override)
+        else:
+            base_dir = Path(__file__).parent.parent / "experiments"
         self.experiment_dir = base_dir / self.experiment_name
         self.experiment_dir.mkdir(parents=True, exist_ok=True)
 

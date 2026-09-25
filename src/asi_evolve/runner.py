@@ -513,21 +513,17 @@ class Runner:
         _install_content_preprocessor(detected, self.opts.per_agent_thinking)
 
         # 6. The vendored Pipeline hardcodes `base_dir = Path(__file__).parent.parent / "experiments"`,
-        #    so it looks for the experiment folder inside the vendored tree. We work
-        #    around this by symlinking our experiment folder into the vendored experiments/
-        #    directory under our run name.
-        vendor_experiments = Path(__file__).parent / "_vendor" / "ASI_Evolve" / "experiments"
-        vendor_experiments.mkdir(parents=True, exist_ok=True)
-        vendor_link = vendor_experiments / self.opts.name
-        if vendor_link.exists() or vendor_link.is_symlink():
-            if vendor_link.is_symlink():
-                vendor_link.unlink()
-            else:
-                shutil.rmtree(vendor_link)
-        vendor_link.symlink_to(exp_dir.resolve())
+        #    so it looks for the experiment folder inside the vendored tree. We override
+        #    the base_dir via a class-level attribute so the Pipeline writes directly to
+        #    our output directory — no symlink hack, no writes to the installed package.
+        from asi_evolve._vendor.ASI_Evolve.pipeline import Pipeline as _Pipeline
+        _Pipeline._asi_evolve_override_base_dir = str(exp_dir.parent.resolve())
 
         # 7. Construct the vendored Pipeline (lazy import — heavy transitive deps)
-        from asi_evolve._vendor.ASI_Evolve.pipeline import Pipeline as _Pipeline
+        pipeline = _Pipeline(  # noqa: F841 — used below
+            config_path=str(config_path),
+            experiment_name=self.opts.name,
+        )
         pipeline = _Pipeline(
             config_path=str(config_path),
             experiment_name=self.opts.name,
