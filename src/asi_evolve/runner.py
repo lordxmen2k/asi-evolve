@@ -288,75 +288,8 @@ def _extract_program_interface(initial_program: Path) -> str:
     return "\n".join(lines)
 
 
-def _make_cognition_init_stub(cognition_src: Path) -> str:
-    """Build an init_cognition.py that chunks a text file into multiple
-    CognitionItems (one per section / paragraph) instead of a single
-    8000-char blob.
+from asi_evolve._cognition_init_stub_template import _make_cognition_init_stub
 
-    The previous version lumped everything into one giant item, which
-    meant the embedding-based retrieval would either match the whole
-    chunk or nothing at all — each round saw the same item (or zero).
-    By chunking we get fine-grained retrieval: each round pulls the
-    1-3 items most relevant to the analysis, not the whole document.
-    """
-    src = Path(cognition_src).resolve()
-    return (
-        "# -*- coding: utf-8 -*-\n"
-        "\"\"\"Auto-generated init_cognition.py - chunks a text file by\n"
-        "markdown headings / blank-line-separated paragraphs and adds each\n"
-        "chunk as a separate CognitionItem so retrieval is fine-grained.\"\"\"\n"
-        "import re\n"
-        "from pathlib import Path\n"
-        "from asi_evolve._vendor.ASI_Evolve.cognition.cognition import Cognition\n"
-        "from asi_evolve._vendor.ASI_Evolve.utils.structures import CognitionItem\n\n"
-        f"_SOURCE = Path({str(src)!r})\n"
-        "_TEXT = _SOURCE.read_text(encoding='utf-8')\n"
-        "_NAME = _SOURCE.stem\n\n"
-        "def _chunks(text: str):\n"
-        "    \"\"\"Split text on markdown headings (## / ###) or blank lines\n"
-        "    into roughly-equal chunks of 200-2000 chars.\"\"\"\n"
-        "    sections = re.split(r'\\n(?=#{1,6} )', text)\n"
-        "    out = []\n"
-        "    for sec in sections:\n"
-        "        sec = sec.strip()\n"
-        "        if not sec:\n"
-        "            continue\n"
-        "        # First line is the heading if present\n"
-        "        lines = sec.split('\\n')\n"
-        "        title = lines[0].lstrip('# ').strip() if lines and lines[0].startswith('#') else ''\n"
-        "        body_lines = lines[1:] if title else lines\n"
-        "        body = '\\n'.join(l for l in body_lines if l.strip()).strip()\n"
-        "        if not body:\n"
-        "            continue\n"
-        "        # Split large bodies into paragraph chunks\n"
-        "        if len(body) <= 1500:\n"
-        "            out.append((title, body))\n"
-        "        else:\n"
-        "            paras = [p.strip() for p in re.split(r'\\n\\n+', body) if p.strip()]\n"
-        "            for p in paras:\n"
-        "                if len(p) > 200:\n"
-        "                    out.append((title, p))\n"
-        "    return out\n\n"
-        "def init_cognition(storage_dir: str):\n"
-        "    cog = Cognition(storage_dir=storage_dir)\n"
-        "    cog.reset()\n"
-        "    for i, (title, body) in enumerate(_chunks(_TEXT)):\n"
-        "        cog.add(CognitionItem(\n"
-        "            content=body,\n"
-        "            source=_NAME,\n"
-        "            metadata={'chunk_index': i, 'title': title},\n"
-        "        ))\n"
-        "    cog._save()\n"
-        "    return cog\n\n"
-        "if __name__ == '__main__':\n"
-        "    cog = init_cognition('./cognition_data')\n"
-        "    print(f'Loaded {len(cog)} cognition items from {_SOURCE.name}')\n"
-    )
-
-
-# ===========================================================================
-# Config rewriting
-# ===========================================================================
 
 def build_config(
     *,
@@ -814,41 +747,9 @@ class Runner:
             eval_script=self.opts.eval_script,
         )
 
-        # 3b. Run init_cognition.py to populate the cognition store.
-        # The framework's Pipeline reads cognition items at start, so we
-        # must populate BEFORE Pipeline() is constructed (which initializes
-        # the cognition FAISS index). Without this step the run sees an
-        # empty store and prints "Retrieved 0 cognition items" every round.
-        init_script = exp_dir / "init_cognition.py"
-        if init_script.exists():
-            try:
-                proc = subprocess.run(
-                    [sys.executable, str(init_script)],
-                    cwd=str(exp_dir),
-                    capture_output=True,
-                    text=True,
-                    timeout=60,
-                )
-                if proc.returncode == 0:
-                    if proc.stdout.strip():
-                        # The stub prints "Loaded N cognition items from xxx"
-                        print(f"[asi-evolve] cognition: {proc.stdout.strip()}",
-                              file=sys.stderr, flush=True)
-                else:
-                    print(
-                        f"[asi-evolve] WARN: init_cognition.py exited {proc.returncode}\n"
-                        f"  stdout: {proc.stdout}\n  stderr: {proc.stderr}",
-                        file=sys.stderr, flush=True,
-                    )
-            except Exception as e:
-                # Best-effort: don't crash the run if init fails. The user
-                # can re-run it manually.
-                print(
-                    f"[asi-evolve] WARN: init_cognition.py failed to run: {type(e).__name__}: {e}\n"
-                    f"  Continuing with empty cognition store. To seed manually:\n"
-                    f"  python {init_script}",
-                    file=sys.stderr, flush=True,
-                )
+        # 3b. init_cognition.py is run AFTER Pipeline() is constructed,
+        # see step 7-alt below — Pipeline.__init__ initializes the Cognition
+        # FAISS index from disk, so we must populate + reload AFTER, not before.
 
         # 4. Resolve eval_script to absolute path. The upstream Engineer's
         # `bash <eval_script>` is invoked from a per-step cwd, so relative
@@ -905,6 +806,63 @@ class Runner:
             config_path=str(config_path),
             experiment_name=self.opts.name,
         )
+
+        # 7-alt. Auto-execute init_cognition.py AFTER Pipeline construction.
+        # Pipeline.__init__ calls Cognition._load() once, so the store
+        # must be populated AFTER, then we reload so the in-memory instance
+        # sees the new items (otherwise 'Retrieved 0 cognition items' forever).
+        init_script = exp_dir / "init_cognition.py"
+        if init_script.exists():
+            try:
+                import runpy
+                cognition_data_dir = str(exp_dir / "cognition_data")
+                runpy.run_path(
+                    str(init_script),
+                    run_name="__main__",
+                    init_globals={"_STORAGE_DIR": cognition_data_dir},
+                )
+                print(
+                    f"[asi-evolve] cognition: initialized from {init_script.name}",
+                    file=sys.stderr, flush=True,
+                )
+                # Reload so the in-memory Cognition sees the new items.
+                # Note: Cognition._load() re-populates `self.items` from
+                # JSON but does NOT refresh the FAISS index — that was built
+                # when Pipeline.__init__ ran and the file didn't exist yet.
+                # We need to rebuild the FAISS vectors. We do this manually
+                # rather than calling .add() because .add() generates new
+                # IDs and would create duplicate entries. Instead, we
+                # re-embed each loaded item and push into FAISS using its
+                # existing str_to_int mapping.
+                cog = pipeline.cognition
+                cog._load()  # re-populate self.items from the JSON the stub just wrote
+                cog.faiss.reset()
+                for item_id, item in list(cog.items.items()):
+                    if not item.content:
+                        continue
+                    int_id = cog.str_to_int.get(item_id)
+                    if int_id is None:
+                        continue
+                    vector = cog.embedding.encode(item.content)
+                    cog.faiss.add(int_id, vector)
+                cog.faiss.save()
+                print(
+                    f"[asi-evolve] cognition: re-indexed {len(cog.items)} items in FAISS",
+                    file=sys.stderr, flush=True,
+                )
+            except SystemExit as e:
+                if e.code not in (None, 0):
+                    print(
+                        f"[asi-evolve] WARN: init_cognition.py exited {e.code}\n"
+                        f"  Continuing with empty cognition store. To seed manually:\n"
+                        f"  python {init_script}",
+                        file=sys.stderr, flush=True,
+                    )
+            except Exception as e:
+                print(
+                    f"[asi-evolve] WARN: init_cognition.py failed to run: {type(e).__name__}: {e}",
+                    file=sys.stderr, flush=True,
+                )
 
         # 7a. Apply v0.1.4 resilience knobs to the pipeline's shared LLMClient.
         # All agents (researcher, manager, engineer, analyzer) share the same
