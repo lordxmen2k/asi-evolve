@@ -712,7 +712,28 @@ class Runner:
             best = pipeline.get_best_node()
             if best is not None:
                 new_best = best.score
-                if new_best > state.best_score:
+                # v0.1.4 patch: a new node whose eval crashed (score=0.0
+                # and an error string in results.temp.error) does NOT count
+                # as a meaningful "no improvement" — the LLM didn't try
+                # to produce a worse solution, it produced broken code.
+                # Don't tick the plateau for that. The broken candidate
+                # still gets added to the DB so future context sampling
+                # learns to avoid it (the LLM will see the error trace
+                # in its analyzer output), but the run budget isn't wasted
+                # by a single eval-script bug.
+                last_node_failed = (
+                    new_best == 0.0
+                    and step_after > step_before
+                    and _node_eval_failed(pipeline)
+                )
+                if last_node_failed:
+                    print(
+                        f"[asi-evolve] round {rounds_done} eval crashed "
+                        f"(score=0.0 + error in results); not ticking plateau",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                elif new_best > state.best_score:
                     state.best_score = new_best
                     state.rounds_since_improvement = 0
                 else:
@@ -752,6 +773,35 @@ class Runner:
 # ===========================================================================
 
 _PREPROCESSOR_INSTALLED = False
+
+
+def _node_eval_failed(pipeline) -> bool:
+    """Return True if the most recently added node's eval failed.
+
+    A node "failed eval" when its score is 0.0 AND its results dict
+    contains an error string in results.temp.error — indicating the
+    candidate code raised an exception when run by eval.sh (e.g. a
+    NameError). The Node is still added to the DB but its score is
+    meaningless, so the wrapper doesn't penalize it as a "no
+    improvement" event for plateau tracking.
+    """
+    try:
+        db = getattr(pipeline, "database", None)
+        if db is None:
+            return False
+        all_nodes = db.get_all() if hasattr(db, "get_all") else list(db)
+        if not all_nodes:
+            return False
+        # The last-added node is what we care about
+        latest = max(all_nodes, key=lambda n: getattr(n, "id", 0) or 0)
+        results = getattr(latest, "results", {}) or {}
+        temp = results.get("temp", {}) if isinstance(results, dict) else {}
+        return bool(temp.get("error"))
+    except Exception:
+        return False
+
+
+
 
 def _install_content_preprocessor(provider_family: str, per_agent_thinking=None) -> None:
     """Patch the vendored LLMClient.chat() to:
