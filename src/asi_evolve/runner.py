@@ -390,14 +390,16 @@ def build_config(
             # The httpx client splits this into read=120, connect=5,
             # write=10, pool=10 so partial failures fail fast.
             #
-            # retry_times=1: the openai SDK ignores "retry_delay" and uses
-            # its own exponential backoff (max_retries=2 default). The
-            # wrapper-level retry loop compounding on top means 6 attempts
-            # total per call. Drop to 1 so the SDK owns retries — and
-            # we can hook our circuit-breaker off the SDK-level failures
-            # instead of double-counting.
+            # retry_times=3 with retry_delay=5: the OpenAI SDK's internal
+            # max_retries only handles 5xx + connection drops AFTER the
+            # first attempt. MiniMax specifically returns 200 with empty
+            # body or drops the connection mid-response, both of which
+            # surface as APIConnectionError and need a fresh socket. The
+            # wrapper-level retry loop with a 5s backoff gives the load
+            # balancer time to route around a bad backend. Each retry
+            # opens a fresh connection (max_keepalive_connections=0).
             "timeout": request_timeout,
-            "retry_times": 1,
+            "retry_times": 3,
             "retry_delay": 5,
         },
         "logging": {
@@ -412,7 +414,7 @@ def build_config(
                 "diff_pattern": r"<<<<<<< SEARCH\n(.*?)=======\n(.*?)>>>>>>> REPLACE",
                 "max_code_length": 10000,
             },
-            "max_retries": {"researcher": 3, "engineer": 2, "analyzer": 2},
+            "max_retries": {"researcher": 5, "engineer": 3, "analyzer": 3},
             "engineer_timeout": 1800,
             "parallel": {"num_workers": 1},
             "sample_n": sample_n,
