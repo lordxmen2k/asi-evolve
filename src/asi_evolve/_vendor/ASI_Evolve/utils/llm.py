@@ -83,11 +83,41 @@ class LLMClient:
         self.retry_delay = retry_delay
         self.extra_params = extra_params
 
-        self.client = OpenAI(
-            api_key=api_key,
-            base_url=base_url,
-            timeout=timeout,
-        )
+        # v0.1.4 patch: pass a custom httpx client that disables connection
+        # keepalive. The default OpenAI SDK client pools connections and
+        # reuses them across calls. On Windows + long-running sessions
+        # this can wedge: a TCP connection goes half-open (firewall idle
+        # timeout, VPN reconnect, sleep/wake), the kernel thinks it's
+        # alive, httpx tries to read on it, and the read blocks forever
+        # because no FIN/RST ever arrives. Setting max_keepalive_connections=0
+        # forces every request to open a fresh TCP connection — slower
+        # (~30ms handshake per call) but no wedged sockets. The user's
+        # ollama run hung in [Analyzer] for 5+ minutes because of this;
+        # ollama itself was fine (curl worked instantly).
+        try:
+            import httpx as _httpx
+            self.client = OpenAI(
+                api_key=api_key,
+                base_url=base_url,
+                timeout=timeout,
+                http_client=_httpx.Client(
+                    timeout=timeout,
+                    limits=_httpx.Limits(
+                        max_connections=8,
+                        max_keepalive_connections=0,
+                        keepalive_expiry=0,
+                    ),
+                ),
+            )
+        except ImportError:
+            # httpx not available — fall back to defaults. User will
+            # hit the wedged-socket bug on long runs, but at least
+            # the wrapper still works.
+            self.client = OpenAI(
+                api_key=api_key,
+                base_url=base_url,
+                timeout=timeout,
+            )
 
         self.logger = get_logger()
         self._thread_local = threading.local()
