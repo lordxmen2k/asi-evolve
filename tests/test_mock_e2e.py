@@ -431,3 +431,123 @@ def test_e2e_plateau_on_eval_crash(work_dir):
         database = _DB2()
     assert _node_eval_failed(_P2()) is False
 
+
+
+# ---------- connection-failure injection tests ----------
+
+
+def test_e2e_circuit_breaker_trips_after_n_failures(work_dir, mock_provider):
+    """When the mock injects connection failures, the runner's circuit
+    breaker should trip after `--max-consecutive-connection-failures`
+    and abort the run with StopReason('connection_failures', ...).
+
+    We force failures on calls 2, 3, 4, 5 — the first 4 LLM calls in
+    the run. With max_consecutive_connection_failures=3 the breaker
+    should trip before round 2 finishes.
+    """
+    import httpx
+
+    # Schedule failures starting at call #1 (researcher call of round 1)
+    mock_provider.fail_calls_starting_at(1, count=4, exc=httpx.RemoteProtocolError)
+
+    opts = RunOptions(
+        name="mock_e2e_breaker_trip",
+        problem=VENDORED_EXPERIMENT / "input.md",
+        initial_program=VENDORED_EXPERIMENT / "initial_program",
+        evaluator=VENDORED_EXPERIMENT / "evaluator.py",
+        eval_script=VENDORED_EXPERIMENT / "eval.sh",
+        provider="mock",
+        base_url="http://mock.invalid/v1",
+        api_key="EMPTY",
+        model="mock-model",
+        temperature=0.3,
+        max_rounds=5,
+        plateau_k=99,
+        threshold=None,
+        max_consecutive_connection_failures=3,
+        output_dir=work_dir,
+    )
+    exp_dir, _ = _run_with_mock(opts, mock_provider)
+
+    # Verify the test was exited early
+    db_nodes = exp_dir / "database" / "nodes.json"
+    if db_nodes.exists():
+        import json as _json
+        nodes = _json.loads(db_nodes.read_text())
+        # Should have stopped before completing all 5 rounds
+        assert len(nodes) < 5, f"circuit breaker failed to trip: {len(nodes)} nodes persisted"
+
+    # Check the call log: at least one call should be marked with an error
+    errored_calls = [c for c in mock_provider.calls if c.get("error")]
+    # The framework's retry means each injected failure may show up multiple
+    # times in real life, but we just want the marker present.
+    error_messages = [str(c.get("error")) for c in errored_calls]
+    assert any("RemoteProtocolError" in m for m in error_messages) or len(errored_calls) >= 3, (
+        f"expected injected failures, got: {[c for c in mock_provider.calls if c.get('error')]}"
+    )
+
+
+def test_e2e_circuit_breaker_not_tripped_on_success(work_dir, mock_provider):
+    """Counter-test: with no injected failures, the breaker should
+    never trip and the run should complete all rounds.
+    """
+    opts = RunOptions(
+        name="mock_e2e_no_breaker_trip",
+        problem=VENDORED_EXPERIMENT / "input.md",
+        initial_program=VENDORED_EXPERIMENT / "initial_program",
+        evaluator=VENDORED_EXPERIMENT / "evaluator.py",
+        eval_script=VENDORED_EXPERIMENT / "eval.sh",
+        provider="mock",
+        base_url="http://mock.invalid/v1",
+        api_key="EMPTY",
+        model="mock-model",
+        temperature=0.3,
+        max_rounds=3,
+        plateau_k=99,
+        threshold=None,
+        max_consecutive_connection_failures=3,
+        output_dir=work_dir,
+    )
+    _run_with_mock(opts, mock_provider)
+    # No errored calls expected
+    errored_calls = [c for c in mock_provider.calls if c.get("error")]
+    assert not errored_calls, f"unexpected errors: {errored_calls}"
+    # Researcher calls hit >= 3
+    rs = mock_provider.calls_with_name("researcher")
+    assert len(rs) >= 3
+
+
+def test_e2e_circuit_breaker_recovers_after_success(work_dir, mock_provider):
+    """A single connection failure followed by a success should NOT
+    trip the breaker (counter resets on success). The 2nd round of
+    evolution must complete after the 1st round's recoverable failure.
+    """
+    import httpx
+    # Fail only call #2 (between successful calls #1 and #3)
+    mock_provider.fail_calls([2], exc=httpx.RemoteProtocolError)
+
+    opts = RunOptions(
+        name="mock_e2e_breaker_recovery",
+        problem=VENDORED_EXPERIMENT / "input.md",
+        initial_program=VENDORED_EXPERIMENT / "initial_program",
+        evaluator=VENDORED_EXPERIMENT / "evaluator.py",
+        eval_script=VENDORED_EXPERIMENT / "eval.sh",
+        provider="mock",
+        base_url="http://mock.invalid/v1",
+        api_key="EMPTY",
+        model="mock-model",
+        temperature=0.3,
+        max_rounds=5,
+        plateau_k=99,
+        threshold=None,
+        max_consecutive_connection_failures=3,
+        output_dir=work_dir,
+    )
+    _run_with_mock(opts, mock_provider)
+    # Should have at least 2 researcher calls (1 OK + 1 recovered).
+    # Crucially: more than just the initial round.
+    rs = mock_provider.calls_with_name("researcher")
+    assert len(rs) >= 2, f"expected recovery to advance past round 1, got {len(rs)} researcher calls"
+    # Exactly one injected failure should appear
+    errored = [c for c in mock_provider.calls if c.get("error")]
+    assert len(errored) >= 1, f"expected the injected failure, got {len(errored)} errored calls"

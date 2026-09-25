@@ -200,6 +200,10 @@ class MockProvider:
         # test hook: when set, always emit this code regardless of mutate()
         # (lets duplicate-detection tests force the same bytes every round)
         self.forced_code: Optional[str] = None
+        # connection-failure injection: fail-on specific call indices,
+        # with a specific exception class
+        self._fail_on_calls: set = set()
+        self._fail_with: type = ConnectionError
 
     # attach to a real LLMClient
     def attach_to(self, llm_client) -> None:
@@ -224,6 +228,22 @@ class MockProvider:
                      or self._sniff_call_name(params.get("messages") or []))
         messages = params.get("messages") or []
         prompt_tokens = sum(len(m.get("content", "")) for m in messages) // 4
+
+        # Connection-failure injection: if this call index is in the
+        # fail-on-call list, raise an APIConnectionError-like exception.
+        # The framework's retry loop will catch it; the LLMClient's
+        # _is_connection_error helper bumps consecutive_connection_failures.
+        if self._fail_on_calls and call_idx in self._fail_on_calls:
+            self.calls.append({
+                "call_idx": call_idx,
+                "call_name": call_name,
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": 0,
+                "content": "[connection failure injected]",
+                "full_content": "",
+                "error": self._fail_with,
+            })
+            raise self._make_connection_error(self._fail_with)
 
         if call_name and call_name.startswith("researcher"):
             resp = self.respond_researcher(self, params, call_idx)
@@ -293,6 +313,37 @@ class MockProvider:
     def calls_with_name(self, prefix: str) -> List[dict]:
         return [c for c in self.calls
                 if (c["call_name"] or "").startswith(prefix)]
+
+    def fail_calls(self, call_indices: List[int], exc: type = ConnectionError) -> None:
+        """Mark the given call indices so they raise `exc` instead of returning
+        a normal response. Used for circuit-breaker tests."""
+        self._fail_on_calls = set(call_indices)
+        self._fail_with = exc
+
+    def fail_calls_starting_at(self, start_idx: int, count: int, exc: type = ConnectionError) -> None:
+        """Fail `count` consecutive calls starting at `start_idx`."""
+        self.fail_calls(list(range(start_idx, start_idx + count)), exc)
+
+    @staticmethod
+    def _make_connection_error(exc_class: type) -> BaseException:
+        """Build a connection-error-like exception.
+
+        The framework's _is_connection_error checks for:
+        - openai.APIConnectionError (class-name match)
+        - any exception whose module starts with httpx / httpcore
+        We try both shapes so the test exercises the full matcher.
+        """
+        try:
+            if exc_class is None or exc_class is ConnectionError:
+                # Simulate an httpx-wrapped openai.APIConnectionError
+                import httpx
+                return httpx.RemoteProtocolError("simulated server disconnect")
+            if exc_class.__module__.startswith("openai"):
+                return exc_class("simulated", request=None)
+            return exc_class("simulated connection failure")
+        except Exception:
+            # Last-resort fallback
+            return ConnectionError("simulated connection failure")
 
     def mutate(self, parent: str, round_idx: int) -> str:
         """Produce a slightly-different `parent` so rounds aren't identical.

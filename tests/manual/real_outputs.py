@@ -144,13 +144,17 @@ def _fallback_outputs() -> List[RealOutput]:
 CACHE_DIR = Path(os.environ.get("ASI_EVOLVE_MOCK_CACHE", "/tmp/real_outputs_cache"))
 
 
-def load_circle_packing_corpus() -> List[RealOutput]:
+def load_circle_packing_corpus(max_chars: int = 9000) -> List[RealOutput]:
     """Try to load real upstream best-program codes from
     GAIR-NLP/ASI-Evolve `experiments/best/circle_packing/`.
 
     Falls back to bundled synthetic-but-realistic if offline.
     Each `code_*` file is wrapped in the Researcher XML shape the
     framework expects: <name>, <motivation>, <code>.
+
+    `max_chars` — drop files bigger than this; the framework's
+    Researcher rejects responses > 10000 chars. Trimming would
+    require rewriting half of the algorithm so we just exclude.
     """
     upstream_files = [
         ("code_map147", "BilevelLP-HexCorner (Upstream best, MAP147)"),
@@ -163,9 +167,7 @@ def load_circle_packing_corpus() -> List[RealOutput]:
         cache = CACHE_DIR / f"upstream-{stem}.py"
         url = f"https://raw.githubusercontent.com/GAIR-NLP/ASI-Evolve/main/experiments/best/circle_packing/{stem}"
         code = _try_fetch(url, cache)
-        if code:
-            # Many of these files start with `#!/usr/bin/env python3` and
-            # a module docstring; both are fine inside <code>.
+        if code and len(code) <= max_chars:
             out.append(RealOutput(
                 name=name,
                 motivation=f"Best-program solution from GAIR-NLP upstream at {stem}.",
