@@ -63,9 +63,15 @@ def init_cognition(storage_dir):
 
 
 if __name__ == '__main__':
-    cog = init_cognition(_STORAGE_DIR)
+    # The wrapper passes _STORAGE_DIR via init_globals when invoking
+    # runpy in-process. If the user runs this file directly as a
+    # subprocess, fall back to the directory next to this file
+    # (the experiment dir), which is the conventional layout.
     import sys as _sys
-    print(f'Loaded {len(cog)} cognition items from {_SOURCE.name}', file=_sys.stderr)
+    from pathlib import Path as _P
+    storage = globals().get('_STORAGE_DIR') or str(_P(__file__).parent / 'cognition_data')
+    cog = init_cognition(storage)
+    print(f'Loaded {len(cog)} cognition items from {_SOURCE.name}', file=_sys.stdout)
 '''
 
 
