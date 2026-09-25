@@ -163,6 +163,15 @@ class LLMClient:
 
         last_error = None
         for attempt in range(self.retry_times):
+            # asi-evolve v0.1.4: check the soft-stop flag at the top of every
+            # retry. On Windows + Git Bash, Ctrl-C often can't interrupt a
+            # blocking C-level httpx call, but the signal handler still runs
+            # between attempts. Polling here means Ctrl-C exits within one
+            # retry_delay window (default 60s) instead of hanging the entire
+            # 9-minute retry budget.
+            if getattr(self, "_stop_requested", False):
+                raise KeyboardInterrupt("asi-evolve: stop requested (Ctrl-C)")
+
             try:
                 start_time = time.time()
                 response = self.client.chat.completions.create(**params)
