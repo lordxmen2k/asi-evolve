@@ -14,6 +14,29 @@ from .logger import get_logger
 from .structures import LLMResponse
 
 
+def _is_connection_error(exc: BaseException) -> bool:
+    """
+    Return True if ``exc`` looks like a transport-layer connection failure
+    (TCP reset, RemoteProtocolError, ConnectionError, etc.) rather than an
+    application-layer error (4xx, 5xx with body, JSON parse, etc.).
+
+    We match by class name to avoid forcing an import-time dependency on
+    httpx/httpcore from this module — and because OpenAI's
+    ``APIConnectionError`` wraps both native socket errors and httpx's
+    ``RemoteProtocolError``.
+    """
+    cls_name = type(exc).__name__
+    if cls_name == "APIConnectionError":
+        return True
+    # OpenAI SDK wraps network errors under openai.APIConnectionError, but
+    # some legacy paths can leak httpx/httpcore exceptions directly. Cover
+    # those too so we don't accidentally classify them as "success".
+    module = type(exc).__module__
+    if module.startswith("httpx") or module.startswith("httpcore"):
+        return True
+    return False
+
+
 class LLMClient:
     """
     Thin wrapper over an OpenAI-compatible chat-completions client.
@@ -59,6 +82,13 @@ class LLMClient:
 
         self.logger = get_logger()
         self._thread_local = threading.local()
+
+        # asi-evolve v0.1.4 resilience knobs
+        self.inter_call_delay_seconds: float = 0.0
+        self.consecutive_connection_failures: int = 0
+        # callback invoked ONCE when a connection failure pushes the counter
+        # past a user-supplied threshold. Set by asi_evolve.runner.Runner.
+        self.connection_failure_handler = None
 
     def set_log_dir(self, log_dir: Optional[Path]):
         """
@@ -156,6 +186,13 @@ class LLMClient:
                 if log_dir:
                     self._log_call_to_file(messages, result, call_name, attempt)
 
+                # asi-evolve v0.1.4: successful call resets the connection-failure
+                # counter (we use the OpenAI SDK's APIConnectionError, which covers
+                # both TCP/connection drops and httpx RemoteProtocolError).
+                self.consecutive_connection_failures = 0
+                if self.inter_call_delay_seconds > 0:
+                    time.sleep(self.inter_call_delay_seconds)
+
                 return result
 
             except Exception as e:
@@ -165,6 +202,21 @@ class LLMClient:
                 )
                 if attempt < self.retry_times - 1:
                     time.sleep(self.retry_delay)
+
+        # All retries exhausted. If the underlying error is an APIConnectionError,
+        # bump the counter and notify the runner (if a handler is registered).
+        if last_error is not None and _is_connection_error(last_error):
+            self.consecutive_connection_failures += 1
+            if self.connection_failure_handler is not None:
+                try:
+                    self.connection_failure_handler(
+                        count=self.consecutive_connection_failures,
+                        error=last_error,
+                    )
+                except Exception as cb_err:  # pragma: no cover - defensive
+                    self.logger.warning(
+                        f"connection_failure_handler raised: {cb_err}"
+                    )
 
         raise last_error
 

@@ -23,6 +23,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -430,6 +431,10 @@ class RunOptions:
     plateau_k: Optional[int] = None
     threshold: Optional[float] = None
 
+    # Resilience knobs (v0.1.4)
+    inter_call_delay_seconds: float = 0.0
+    max_consecutive_connection_failures: int = 3
+
     # Output
     output_dir: Optional[Path] = None       # if None, uses default runs/<name>-<ts>/
 
@@ -520,16 +525,36 @@ class Runner:
         _Pipeline._asi_evolve_override_base_dir = str(exp_dir.parent.resolve())
 
         # 7. Construct the vendored Pipeline (lazy import — heavy transitive deps)
-        pipeline = _Pipeline(  # noqa: F841 — used below
-            config_path=str(config_path),
-            experiment_name=self.opts.name,
-        )
         pipeline = _Pipeline(
             config_path=str(config_path),
             experiment_name=self.opts.name,
         )
 
-        # 7. Stop-condition state
+        # 7a. Apply v0.1.4 resilience knobs to the pipeline's shared LLMClient.
+        # All agents (researcher, manager, engineer, analyzer) share the same
+        # `pipeline.llm` instance, so one config wiring covers every call.
+        max_failures = self.opts.max_consecutive_connection_failures
+        if hasattr(pipeline, "llm"):
+            pipeline.llm.inter_call_delay_seconds = (
+                self.opts.inter_call_delay_seconds
+            )
+            pipeline.llm.consecutive_connection_failures = 0
+
+            def _on_connection_failure(count: int, error: BaseException):
+                if count >= max_failures:
+                    self.request_stop()
+                    print(
+                        f"[asi-evolve] circuit breaker tripped: "
+                        f"{count} consecutive connection failures "
+                        f"(threshold {max_failures}). Requesting stop. "
+                        f"Last error: {type(error).__name__}: {error}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+
+            pipeline.llm.connection_failure_handler = _on_connection_failure
+
+        # 7b. Stop-condition state
         stop_cfg = StopConfig(
             max_rounds=self.opts.max_rounds,
             max_hours=self.opts.max_hours,
@@ -538,33 +563,57 @@ class Runner:
         )
         state = StopState()
 
+        # Cache the LLMClient reference for the loop below.
+        pipeline_llm = getattr(pipeline, "llm", None)
+
         # 8. Install signal handler so Ctrl-C requests a soft stop
         original_handler = signal.getsignal(signal.SIGINT)
         def _on_sigint(sig, frame):
             self.request_stop()
         signal.signal(signal.SIGINT, _on_sigint)
         try:
-            # 9. Run the loop in round-sized chunks so we can check stop conditions
+            # 9. Run the loop one round at a time so we can check stop conditions
+            # between rounds (and react to soft-stops / circuit-breaker).
+            # Upstream's Pipeline.run() takes max_steps — we pass 1 and loop.
             rounds_done = 0
             while rounds_done < self.opts.max_rounds:
                 if self._stop_requested:
                     return StopReason("user_request", "user requested stop (SIGINT)")
 
-                # Run a single round through the upstream pipeline
-                # The Pipeline doesn't expose a "run_one_round" API, so we
-                # drive it round-by-round by setting max_steps and stepping.
-                # For simplicity in v0.1.0, we call the full run() once and
-                # then loop over stats — this matches upstream's behavior.
-                # (Future v0.2: replace with true single-step API.)
-                pipeline.run(
-                    max_steps=self.opts.max_rounds,
-                    eval_script=str(abs_eval_script or (exp_dir / "eval.sh")),
-                    sample_n=self.opts.sample_n,
-                )
+                # Track whether this round actually produced a successful step.
+                # The Pipeline doesn't raise on step failures (it logs "Step
+                # failed, continuing"), so we compare pipeline.step counts.
+                step_before = getattr(pipeline, "step", 0)
+                try:
+                    pipeline.run(
+                        max_steps=1,
+                        eval_script=str(abs_eval_script or (exp_dir / "eval.sh")),
+                        sample_n=self.opts.sample_n,
+                    )
+                except Exception as step_exc:
+                    print(
+                        f"[asi-evolve] step {step_before + 1} raised: "
+                        f"{type(step_exc).__name__}: {step_exc}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
 
-                rounds_done = self.opts.max_rounds  # upstream runs to completion in one call
+                step_after = getattr(pipeline, "step", step_before)
+                if step_after > step_before:
+                    rounds_done += 1
 
-                # Update stop state from final stats
+                # Check the connection-failure circuit breaker FIRST — it can
+                # fire mid-run via the LLMClient's failure handler.
+                if (
+                    pipeline_llm is not None
+                    and pipeline_llm.consecutive_connection_failures >= max_failures
+                ):
+                    return StopReason(
+                        "connection_failures",
+                        f"{max_failures} consecutive API connection failures",
+                    )
+
+                # Update stop state
                 best = pipeline.get_best_node()
                 if best is not None:
                     new_best = best.score
@@ -572,7 +621,26 @@ class Runner:
                         state.best_score = new_best
                         state.rounds_since_improvement = 0
                     else:
+                        # v0.1.4: a step that didn't improve the best also
+                        # counts as a plateau tick — including steps that
+                        # raised and steps where pipeline.step didn't advance.
                         state.rounds_since_improvement += 1
+
+                # v0.1.4: also tick the plateau on round_failed steps where
+                # the pipeline didn't even produce a node.
+                if step_after == step_before:
+                    state.rounds_since_improvement += 1
+
+                if self.opts.on_round:
+                    self.opts.on_round(rounds_done, {
+                        "best": state.best_score,
+                        "rounds_since_improvement": state.rounds_since_improvement,
+                        "consecutive_connection_failures": (
+                            pipeline_llm.consecutive_connection_failures
+                            if pipeline_llm is not None
+                            else 0
+                        ),
+                    })
 
                 stop_reason = check_stop(stop_cfg, state, rounds_done)
                 if stop_reason is not None:

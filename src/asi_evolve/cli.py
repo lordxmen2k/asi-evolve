@@ -160,6 +160,20 @@ Examples:
         help="Stop when any candidate reaches this score.",
     )
 
+    # --- Resilience knobs (v0.1.4) ---
+    parser.add_argument(
+        "--inter-call-delay",
+        type=float, default=0.0,
+        help="Seconds to sleep AFTER each successful LLM call. Useful when "
+             "the provider enforces a per-minute quota. Default 0 (no delay).",
+    )
+    parser.add_argument(
+        "--max-consecutive-connection-failures",
+        type=int, default=3,
+        help="Stop the run after this many consecutive APIConnectionError "
+             "steps (avoids burning hours on dead network). Default 3.",
+    )
+
     # --- Surface ---
     parser.add_argument(
         "--serve",
@@ -268,6 +282,8 @@ Examples:
         plateau_k=args.plateau,
         threshold=args.threshold,
         output_dir=args.output,
+        inter_call_delay_seconds=args.inter_call_delay,
+        max_consecutive_connection_failures=args.max_consecutive_connection_failures,
     )
 
     runner = Runner(options)

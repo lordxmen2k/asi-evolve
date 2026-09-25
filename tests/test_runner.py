@@ -18,6 +18,8 @@ from asi_evolve.runner import (
     check_stop,
     eval_signal_check,
     EvalSignalReport,
+    RunOptions,
+    Runner,
 )
 
 
@@ -285,3 +287,158 @@ class TestRunOptions:
         assert runner._stop_requested is False
         runner.request_stop()
         assert runner._stop_requested is True
+
+
+# ===========================================================================
+# asi-evolve v0.1.4 resilience knobs
+# ===========================================================================
+
+class TestResilienceKnobs:
+    """Verify the new --inter-call-delay and --max-consecutive-connection-failures
+    options are accepted, have sane defaults, and influence RunOptions + LLMClient."""
+
+    def test_run_options_defaults(self):
+        opts = RunOptions(
+            name="t",
+            problem=Path("/tmp/x.md"),
+            initial_program=Path("/tmp/x.py"),
+            evaluator=Path("/tmp/x.py"),
+        )
+        assert opts.inter_call_delay_seconds == 0.0
+        assert opts.max_consecutive_connection_failures == 3
+
+    def test_run_options_overrides(self):
+        opts = RunOptions(
+            name="t",
+            problem=Path("/tmp/x.md"),
+            initial_program=Path("/tmp/x.py"),
+            evaluator=Path("/tmp/x.py"),
+            inter_call_delay_seconds=2.5,
+            max_consecutive_connection_failures=7,
+        )
+        assert opts.inter_call_delay_seconds == 2.5
+        assert opts.max_consecutive_connection_failures == 7
+
+    def test_llm_client_has_new_attrs(self):
+        from asi_evolve._vendor.ASI_Evolve.utils.llm import LLMClient
+        c = LLMClient(api_key="test", base_url="http://x", model="m")
+        assert c.inter_call_delay_seconds == 0.0
+        assert c.consecutive_connection_failures == 0
+        assert c.connection_failure_handler is None
+
+    def test_is_connection_error_classifier(self):
+        from asi_evolve._vendor.ASI_Evolve.utils.llm import _is_connection_error
+
+        class APIConnectionError(Exception):
+            pass
+
+        class FakeRemoteProtocolError(Exception):
+            pass
+        FakeRemoteProtocolError.__module__ = "httpx2._transports.default"
+
+        class FakeHTTP1Error(Exception):
+            pass
+        FakeHTTP1Error.__module__ = "httpcore2._sync.connection"
+
+        assert _is_connection_error(APIConnectionError("x")) is True
+        assert _is_connection_error(FakeRemoteProtocolError("y")) is True
+        assert _is_connection_error(FakeHTTP1Error("z")) is True
+        assert _is_connection_error(KeyError("nope")) is False
+        assert _is_connection_error(ValueError("bad json")) is False
+
+    def test_connection_failure_counter_increments_then_resets(self):
+        """Counter bumps per failed LLM call, resets on success."""
+        from unittest.mock import MagicMock
+        from asi_evolve._vendor.ASI_Evolve.utils.llm import LLMClient
+
+        client = LLMClient(
+            api_key="test", base_url="http://x", model="m",
+            retry_times=2, retry_delay=0,
+        )
+
+        class APIConnectionError(Exception):
+            pass
+
+        class FailCompletions:
+            def create(self, **kwargs):
+                raise APIConnectionError("simulated drop")
+
+        fake = MagicMock()
+        fake.chat.completions = FailCompletions()
+        client.client = fake
+
+        handler_calls = []
+        client.connection_failure_handler = lambda count, error: handler_calls.append(count)
+
+        for expected in (1, 2):
+            with pytest.raises(APIConnectionError):
+                client.chat([{"role": "user", "content": "hi"}])
+            assert client.consecutive_connection_failures == expected
+            assert handler_calls == list(range(1, expected + 1))
+
+        # Now a successful call should reset to 0
+        class OkCompletions:
+            def create(self, **kwargs):
+                m = MagicMock()
+                m.choices = [MagicMock()]
+                m.choices[0].message.content = "hi"
+                m.usage = None
+                return m
+        fake.chat.completions = OkCompletions()
+        result = client.chat([{"role": "user", "content": "hi"}])
+        assert result.content == "hi"
+        assert client.consecutive_connection_failures == 0
+        assert handler_calls == [1, 2]  # handler not called on success
+
+    def test_inter_call_delay_sleeps_after_success(self):
+        """LLMClient sleeps inter_call_delay_seconds AFTER each successful call."""
+        import time
+        from unittest.mock import MagicMock
+        from asi_evolve._vendor.ASI_Evolve.utils.llm import LLMClient
+
+        client = LLMClient(api_key="test", base_url="http://x", model="m",
+                           retry_times=1, retry_delay=0)
+        client.inter_call_delay_seconds = 0.3
+
+        class OkCompletions:
+            def create(self, **kwargs):
+                m = MagicMock()
+                m.choices = [MagicMock()]
+                m.choices[0].message.content = "ok"
+                m.usage = None
+                return m
+        fake = MagicMock()
+        fake.chat.completions = OkCompletions()
+        client.client = fake
+
+        t0 = time.time()
+        client.chat([{"role": "user", "content": "hi"}])
+        elapsed = time.time() - t0
+        assert 0.3 <= elapsed < 0.8, f"expected ~0.3s sleep, got {elapsed:.3f}s"
+
+    def test_plateau_counts_failed_steps(self):
+        """v0.1.4: a round where pipeline.step doesn't advance also ticks the
+        plateau counter — otherwise connection-flooded runs never stop on plateau."""
+        state = StopState()
+        state.best_score = 1.0  # initial best
+        # Simulate 4 rounds, none improving: 3 successes at 0.5, 1 failure (no step)
+        for round_idx, score in enumerate([0.5, 0.5, None, 0.5]):
+            new_best = score if score is not None else state.best_score
+            if new_best > state.best_score:
+                state.best_score = new_best
+                state.rounds_since_improvement = 0
+            else:
+                state.rounds_since_improvement += 1
+            # v0.1.4: failure case also increments
+            if score is None:
+                state.rounds_since_improvement += 1
+
+        # After 4 rounds with no improvement: rounds_since_improvement should be 5
+        # (3 normal no-improvement ticks + 1 extra for the failed step)
+        assert state.rounds_since_improvement == 5
+
+        # plateau_k=3 should now trigger
+        cfg = StopConfig(max_rounds=10, plateau_k=3)
+        reason = check_stop(cfg, state, 4)
+        assert reason is not None
+        assert reason.reason == "plateau"

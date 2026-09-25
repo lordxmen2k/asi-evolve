@@ -12,6 +12,35 @@
   `_asi_evolve_override_base_dir` and writes directly to the user's
   `--output` dir. The vendored tree is never touched at runtime.
 
+### Added
+
+- **`--inter-call-delay SECONDS`** (CLI / `inter_call_delay_seconds` on
+  `RunOptions`). Sleep N seconds AFTER each successful LLM call. Helps users
+  on providers with strict per-minute quotas (e.g. MiniMax-M3 during peak
+  hours) throttle themselves out of 429s. Default 0 (no delay).
+
+- **`--max-consecutive-connection-failures N`** (CLI /
+  `max_consecutive_connection_failures` on `RunOptions`). Circuit-breaker:
+  after N consecutive `APIConnectionError` failures (TCP reset, server
+  disconnect, etc.) the runner stops with `StopReason("connection_failures",
+  ...)` instead of burning through another 9-minute retry budget per step.
+  Default 3.
+
+### Changed
+
+- **Plateau counter now ticks on failed steps too.** A round where
+  `pipeline.step` doesn't advance (LLM dropped the request, eval script
+  crashed, etc.) increments `rounds_since_improvement` instead of being
+  silently ignored. With `--plateau 3`, this means a connection-flooded
+  run will stop in ~3 dead steps instead of running the full budget.
+
+- **Runner drives `pipeline.run(max_steps=1)` in a tight loop.** v0.1.0-0.1.3
+  called `pipeline.run(max_steps=max_rounds)` once and let upstream loop
+  internally, which meant the runner couldn't react to soft-stops or
+  circuit-breaker state between rounds. v0.1.4 round-steps so the
+  circuit-breaker, plateau counter, and Ctrl-C handler are all checked
+  between rounds.
+
 # CHANGELOG
 
 All notable changes to `asi-evolve` will be documented in this file.
