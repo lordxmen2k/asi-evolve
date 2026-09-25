@@ -278,14 +278,26 @@ Examples:
         import time
         args.name = f"asi-evolve-{time.strftime('%Y%m%d-%H%M%S')}"
 
-    # Validate required files exist (fail-fast, the kronos-finance way)
+    # Validate required files exist (fail-fast, the kronos-finance way).
+    # On Windows + Git Bash, stderr can get eaten by shell quirks, so we
+    # also write the error to stdout + flush both streams to make it
+    # impossible to miss.
+    def _fail(reason: str) -> int:
+        msg = f"\n[asi-evolve] FATAL: {reason}\n"
+        sys.stderr.write(msg)
+        sys.stderr.flush()
+        sys.stdout.write(msg)
+        sys.stdout.flush()
+        # argparse-style usage so the user knows what was wrong
+        parser.print_usage(sys.stderr)
+        sys.stderr.flush()
+        return 2
+
     for path in (args.problem, args.initial, args.evaluator):
         if not path.exists():
-            print(f"asi-evolve: input file not found: {path}", file=sys.stderr)
-            return 2
+            return _fail(f"input file not found: {path}")
     if args.cognition is not None and not args.cognition.exists():
-        print(f"asi-evolve: --cognition file not found: {args.cognition}", file=sys.stderr)
-        return 2
+        return _fail(f"--cognition file not found: {args.cognition}")
 
     # Build RunOptions
     from asi_evolve.runner import Runner, RunOptions, StopReason
