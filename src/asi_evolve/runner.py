@@ -176,6 +176,7 @@ def build_config(
     per_agent_thinking: Optional[dict[str, str]] = None,
     max_rounds: int = 50,
     sample_n: int = 3,
+    researcher_mode: str = "diff",
 ) -> dict:
     """Build an upstream-compatible config dict.
 
@@ -221,7 +222,7 @@ def build_config(
         "pipeline": {
             "agents": {"manager": False, "researcher": True, "engineer": True, "analyzer": True},
             "researcher": {
-                "diff_based_evolution": True,
+                "diff_based_evolution": False if researcher_mode == "full" else True,
                 "diff_pattern": r"<<<<<<< SEARCH\n(.*?)=======\n(.*?)>>>>>>> REPLACE",
                 "max_code_length": 10000,
             },
@@ -432,6 +433,16 @@ class RunOptions:
     plateau_k: Optional[int] = None
     threshold: Optional[float] = None
 
+    # Researcher mode (v0.1.4 patch)
+    # diff = LLM emits <<<<<<< SEARCH / >>>>>>> REPLACE blocks applied
+    #   to the parent code. Saves tokens on large files but small models
+    #   (qwen2.5-coder:7b, llama-3.1-8b) often fail to produce matching
+    #   search text, causing "Diff block: Search text not found in code"
+    #   warnings and forcing full-rewrite retries anyway.
+    # full = LLM rewrites the whole candidate from scratch. More tokens
+    #   but more reliable for local 7B-8B models.
+    researcher_mode: str = "diff"
+
     # Resilience knobs (v0.1.4)
     inter_call_delay_seconds: float = 0.0
     max_consecutive_connection_failures: int = 3
@@ -578,6 +589,7 @@ class Runner:
             per_agent_thinking=self.opts.per_agent_thinking,
             max_rounds=self.opts.max_rounds,
             sample_n=self.opts.sample_n,
+            researcher_mode=self.opts.researcher_mode,
         )
 
         # The vendored Pipeline reads its config from the experiment dir.

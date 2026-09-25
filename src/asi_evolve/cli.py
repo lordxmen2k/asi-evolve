@@ -157,6 +157,18 @@ Examples:
         help="Number of nodes sampled per round. Default 3.",
     )
     parser.add_argument(
+        "--researcher-mode",
+        choices=["diff", "full"],
+        default="diff",
+        help=(
+            "How the Researcher proposes new candidates. "
+            "'diff' (default): emit SEARCH/REPLACE blocks applied to the parent code. "
+            "'full': rewrite the whole candidate from scratch. Use 'full' for small "
+            "local models (qwen2.5-coder:7b, llama-3.1-8b) that often fail to "
+            "produce matching diff search text."
+        ),
+    )
+    parser.add_argument(
         "--max-hours",
         type=float, default=None,
         help="Wall-clock budget in hours. Stops when exceeded.",
@@ -320,6 +332,7 @@ Examples:
         per_agent_thinking=per_agent,
         max_rounds=args.max_rounds,
         sample_n=args.sample_n,
+        researcher_mode=args.researcher_mode,
         max_hours=args.max_hours,
         plateau_k=args.plateau,
         threshold=args.threshold,
