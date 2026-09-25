@@ -566,6 +566,34 @@ run budget isn't wasted on a single eval-script bug. You'll see:
 not ticking plateau
 ```
 
+#### I.18 — `--cognition` auto-chunks `cognition.md` by headings
+
+The auto-generated `init_cognition.py` no longer dumps the whole
+file as one giant `CognitionItem`. It now chunks on markdown
+headings (## / ###) and paragraph breaks, so each piece becomes
+its own item with `chunk_index` + `title` metadata. Per-round
+retrieval pulls the 1-3 chunks most relevant to the analysis text
+instead of matching-the-whole-doc-or-nothing.
+
+`cog.reset()` runs first so re-runs don't accumulate duplicates.
+
+Before the fix, this is what you'd see every round:
+```
+[2026-09-25 09:18:57] [INFO] Retrieved 0 cognition items
+```
+even with a 50-line `cognition.md`. Now you see:
+```
+[2026-09-25 09:18:57] [INFO] (database: N nodes, cognition: K items)
+[2026-09-25 09:18:57] [INFO] Retrieved 2 cognition items
+```
+(K depends on how your `cognition.md` splits — typically 3-20.)
+
+The wrapper auto-runs `python init_cognition.py` once when you
+start the run. To refresh manually (after editing `cognition.md`):
+```bash
+python runs/<name>/experiments/<name>/init_cognition.py
+```
+
 Both licenses ship in the wheel. PyPI users see only the README but both LICENSE files are bundled and visible from the package metadata.
 
 ---
