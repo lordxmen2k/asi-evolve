@@ -602,3 +602,54 @@ class TestStripMarkdownFences:
         # we're fine.
         result = _strip_markdown_fences(plain_with_comment)
         assert "def schedule" in result
+
+
+class TestShortenEvalError:
+    """Tests for _shorten_eval_error() — condenses Python tracebacks
+    in eval-script stderr down to the exception type + location."""
+
+    def test_picks_last_exception_line(self):
+        from asi_evolve._vendor.ASI_Evolve.pipeline.engineer.engineer import (
+            _shorten_eval_error,
+        )
+        stderr = (
+            "Traceback (most recent call last):\n"
+            '  File "C:/foo/evaluator.py", line 148, in <module>\n'
+            "    result = evaluate(sys.argv[1])\n"
+            '  File "C:/foo/step_1/code", line 17, in schedule\n'
+            "    if used_mem + cost <= budget and total_runtime + req[\"est_runtime_ms\"] <= gpu_state[\"latency_budget_ms\"]:\n"
+            "KeyError: 'latency_budget_ms'\n"
+        )
+        out = _shorten_eval_error(stderr)
+        assert "KeyError: 'latency_budget_ms'" in out
+        assert "Traceback" not in out  # no traceback frames
+        assert "code\", line 17" in out  # but the file/line hint is preserved
+
+    def test_empty_stderr_returns_empty(self):
+        from asi_evolve._vendor.ASI_Evolve.pipeline.engineer.engineer import (
+            _shorten_eval_error,
+        )
+        assert _shorten_eval_error("") == ""
+
+    def test_handles_syntax_error(self):
+        from asi_evolve._vendor.ASI_Evolve.pipeline.engineer.engineer import (
+            _shorten_eval_error,
+        )
+        stderr = (
+            "  File \"<frozen importlib._bootstrap_external>\", line 893, in get_code\n"
+            '  File "C:/foo/step_1/code", line 1\n'
+            "    ```python\n"
+            "        ^\n"
+            "SyntaxError: invalid syntax\n"
+        )
+        out = _shorten_eval_error(stderr)
+        assert "SyntaxError: invalid syntax" in out
+        assert "Traceback" not in out
+
+    def test_no_exception_line_falls_back_to_tail(self):
+        from asi_evolve._vendor.ASI_Evolve.pipeline.engineer.engineer import (
+            _shorten_eval_error,
+        )
+        stderr = "just some random text\nno exception here\nlast line"
+        out = _shorten_eval_error(stderr)
+        assert "last line" in out

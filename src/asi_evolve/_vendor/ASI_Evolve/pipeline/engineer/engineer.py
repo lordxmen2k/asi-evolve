@@ -41,6 +41,78 @@ def _strip_markdown_fences(code: str) -> str:
     return "\n".join(cleaned)
 
 
+def _shorten_eval_error(stderr: str, max_chars: int = 400) -> str:
+    """Condense an eval-script stderr down to its last useful line.
+
+    A typical Python traceback in stderr looks like:
+        Traceback (most recent call last):
+          File "C:/.../evaluator.py", line 148, in <module>
+            result = evaluate(sys.argv[1])
+          File "C:/.../evaluator.py", line 121, in evaluate
+            candidate = load_candidate(code_path)
+          ...
+          File "C:/.../step_1/code", line 17, in schedule
+            if used_mem + cost <= budget and total_runtime + ... <= gpu_state["latency_budget_ms"]:
+        KeyError: 'latency_budget_ms'
+
+    The user only needs:
+        KeyError: 'latency_budget_ms'  at  step_1/code:17
+
+    Drop the traceback frames, keep the error type + location. The
+    full stderr still goes into log_dir/errors.log via error_trace()
+    so users who need the full stack can grep for it.
+    """
+    if not stderr:
+        return ""
+    stderr = stderr.strip()
+    # Find the last non-indented line that looks like an exception
+    # type. Format: "KeyError: 'foo'" / "NameError: name 'bar' not
+    # defined" / "SyntaxError: invalid syntax"
+    lines = stderr.splitlines()
+    last_exc_line = None
+    for line in lines:
+        # Exception lines don't start with whitespace
+        if line and not line[0].isspace() and ":" in line:
+            # Heuristic: starts with capital letter or ends with "Error"
+            first_token = line.split(":", 1)[0]
+            if first_token.endswith("Error") or first_token.endswith("Exception"):
+                last_exc_line = line
+    # Also grab the last "File ..." frame to give the user a hint
+    # about which line in their code is wrong
+    last_file_line = None
+    for line in lines:
+        if 'File "' in line and 'line ' in line:
+            last_file_line = line.strip()
+    if last_exc_line:
+        if last_file_line:
+            return f"{last_exc_line}\n  → {last_file_line}"
+        return last_exc_line
+    # No exception line found — return the tail (capped)
+    tail = "\n".join(lines[-5:])
+    if len(tail) > max_chars:
+        tail = tail[-max_chars:]
+    return tail
+
+
+def _dump_full_eval_stderr(logger, label: str, stderr: str) -> None:
+    """Write the full eval-script stderr (with the Python traceback) to
+    log_dir/errors.log. The console only sees the shortened summary.
+    No-op if no log_dir is set (e.g. dry-run / smoke test outside of
+    an experiment folder).
+    """
+    if not stderr or logger.log_dir is None:
+        return
+    try:
+        import datetime as _dt
+        errors_log = logger.log_dir / "errors.log"
+        logger.log_dir.mkdir(parents=True, exist_ok=True)
+        ts = _dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with open(errors_log, "a", encoding="utf-8") as fh:
+            fh.write(f"[{ts}] [{label}]\n{stderr}\n")
+    except Exception:
+        pass
+
+
 class Engineer(BaseAgent):
     """
     Execute experiment code, parse metrics, and optionally apply an LLM judge.
@@ -98,14 +170,29 @@ class Engineer(BaseAgent):
 
                 if not results.get("success", False):
                     success = False
-                    error = results.get("temp", {}).get("error") or results.get("error", "Eval returned success=False")
-                    self.logger.error(f"[Engineer] Eval failed: {error}")
+                    raw_error = results.get("temp", {}).get("error") or results.get("error", "Eval returned success=False")
+                    error = _shorten_eval_error(raw_error)
+                    # v0.1.4: write the error detail to evolve.log + errors.log
+                    # via logger.info() so it's NOT considered ERROR level
+                    # by the console (which is set to INFO). The user only
+                    # needs the shortened summary in evolve.log; the full
+                    # stderr with traceback goes to errors.log for grep.
+                    self.logger.info(f"[Engineer] Eval failed: {error}")
+                    _dump_full_eval_stderr(
+                        self.logger, "Eval stderr",
+                        results.get("temp", {}).get("stderr", ""),
+                    )
 
                 assert "eval_score" in results, "eval results must contain 'eval_score' field"
             else:
                 success = False
-                error = eval_result.get("error", "Eval script failed")
-                self.logger.error(f"[Engineer] Eval failed: {error}")
+                raw_error = eval_result.get("error", "Eval script failed")
+                error = _shorten_eval_error(raw_error)
+                # Same — info-level (not error-level) so console stays quiet.
+                self.logger.info(f"[Engineer] Eval failed: {error}")
+                _dump_full_eval_stderr(
+                    self.logger, "Eval stderr", eval_result.get("stderr", ""),
+                )
                 results = {
                     "temp": {
                         "stdout": eval_result.get("stdout", ""),
