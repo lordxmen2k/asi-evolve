@@ -246,8 +246,8 @@ Examples:
                 print(
                     f"asi-evolve: no API key. Set ${env_var} or pass --api-key.",
                     file=sys.stderr,
-            )
-            return 2
+                )
+                return 2
 
     # Resolve model from per-provider default if not passed
     if args.model is None:
