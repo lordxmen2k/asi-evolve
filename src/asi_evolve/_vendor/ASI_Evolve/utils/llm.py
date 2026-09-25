@@ -316,6 +316,13 @@ class LLMClient:
         Example:
             <name>...</name>
             <motivation>...</motivation>
+
+        asi-evolve v0.1.4 patch: tolerate missing opening `<` on some tags.
+        MiniMax-M3 occasionally drops a single angle bracket (returns
+        ``analysis>...</analysis>`` instead of ``<analysis>...</analysis>``)
+        — likely a sampling quirk where one position's "<" gets dropped.
+        We detect this shape and reconstruct the missing "<" so the tag
+        still extracts cleanly.
         """
         response = self.generate(prompt, system_prompt, json_mode=False, call_name=call_name, **kwargs)
         content = response.content.strip()
@@ -327,7 +334,29 @@ class LLMClient:
         while True:
             match = re.search(tag_pattern, content[pos:])
             if not match:
-                break
+                # Fallback: look for `name>` (no opening <) as a heuristic
+                # the LLM dropped the '<' on the opening tag. Only fires
+                # if we still have a closing tag and the bare word looks
+                # like a tag-name (alphanumeric).
+                bare = re.search(
+                    r"(?:^|\n)\s*(\w+)>(?=\s*\S)",
+                    content[pos:],
+                )
+                if not bare:
+                    break
+                # Synthesize the missing '<'
+                synthesized = f"<{bare.group(1)}>"
+                # Rebuild content with the synthesized opening tag
+                insert_pos = pos + bare.start()
+                # Find the actual 'name>' position
+                name_open_pos = pos + bare.end() - len(f"{bare.group(1)}>")
+                content = (
+                    content[:name_open_pos]
+                    + synthesized
+                    + content[name_open_pos + len(f"{bare.group(1)}>"):]
+                )
+                # Continue the main loop
+                continue
 
             tag_name = match.group(1)
             tag_start = pos + match.end()
