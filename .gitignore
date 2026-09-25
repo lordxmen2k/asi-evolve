@@ -47,3 +47,7 @@ src/asi_evolve/_vendor/ASI_Evolve/experiments/
 
 # Local pytest tempdir (created by --basetemp=.pytest-tmp)
 .pytest-tmp/
+p.md
+i.py
+e.py
+es.sh

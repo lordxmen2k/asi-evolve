@@ -1,1 +1,0 @@
-def evaluate(c): return 1
