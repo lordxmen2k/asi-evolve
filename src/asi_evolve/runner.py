@@ -267,22 +267,67 @@ def _extract_program_interface(initial_program: Path) -> str:
 
 
 def _make_cognition_init_stub(cognition_src: Path) -> str:
-    """Build an init_cognition.py that imports a text file as a CognitionItem."""
+    """Build an init_cognition.py that chunks a text file into multiple
+    CognitionItems (one per section / paragraph) instead of a single
+    8000-char blob.
+
+    The previous version lumped everything into one giant item, which
+    meant the embedding-based retrieval would either match the whole
+    chunk or nothing at all — each round saw the same item (or zero).
+    By chunking we get fine-grained retrieval: each round pulls the
+    1-3 items most relevant to the analysis, not the whole document.
+    """
     src = Path(cognition_src).resolve()
     return (
-        "\"\"\"Auto-generated init_cognition.py — wraps a text file as a single cognition item.\"\"\"\n"
+        "\"\"\"Auto-generated init_cognition.py — chunks a text file by\n"
+        "markdown headings / blank-line-separated paragraphs and adds each\n"
+        "chunk as a separate CognitionItem so retrieval is fine-grained.\"\"\"\n"
+        "import re\n"
         "from pathlib import Path\n"
-        "from asi_evolve._vendor.ASI_Evolve.cognition import Cognition\n"
+        "from asi_evolve._vendor.ASI_Evolve.cognition.cognition import Cognition\n"
         "from asi_evolve._vendor.ASI_Evolve.utils.structures import CognitionItem\n\n"
-        f"_CURRICULUM = Path({str(src)!r}).read_text(encoding='utf-8')\n\n"
+        f"_SOURCE = Path({str(src)!r})\n"
+        "_TEXT = _SOURCE.read_text(encoding='utf-8')\n"
+        "_NAME = _SOURCE.stem\n\n"
+        "def _chunks(text: str):\n"
+        "    \"\"\"Split text on markdown headings (## / ###) or blank lines\n"
+        "    into roughly-equal chunks of 200-2000 chars.\"\"\"\n"
+        "    sections = re.split(r'\\n(?=#{1,6} )', text)\n"
+        "    out = []\n"
+        "    for sec in sections:\n"
+        "        sec = sec.strip()\n"
+        "        if not sec:\n"
+        "            continue\n"
+        "        # First line is the heading if present\n"
+        "        lines = sec.split('\\n')\n"
+        "        title = lines[0].lstrip('# ').strip() if lines and lines[0].startswith('#') else ''\n"
+        "        body_lines = lines[1:] if title else lines\n"
+        "        body = '\\n'.join(l for l in body_lines if l.strip()).strip()\n"
+        "        if not body:\n"
+        "            continue\n"
+        "        # Split large bodies into paragraph chunks\n"
+        "        if len(body) <= 1500:\n"
+        "            out.append((title, body))\n"
+        "        else:\n"
+        "            paras = [p.strip() for p in re.split(r'\\n\\n+', body) if p.strip()]\n"
+        "            for p in paras:\n"
+        "                if len(p) > 200:\n"
+        "                    out.append((title, p))\n"
+        "    return out\n\n"
         "def init_cognition(storage_dir: str):\n"
         "    cog = Cognition(storage_dir=storage_dir)\n"
-        "    cog.add(CognitionItem(content=_CURRICULUM[:8000], source='curriculum'))\n"
+        "    cog.reset()\n"
+        "    for i, (title, body) in enumerate(_chunks(_TEXT)):\n"
+        "        cog.add(CognitionItem(\n"
+        "            content=body,\n"
+        "            source=_NAME,\n"
+        "            metadata={'chunk_index': i, 'title': title},\n"
+        "        ))\n"
         "    cog._save()\n"
         "    return cog\n\n"
         "if __name__ == '__main__':\n"
         "    cog = init_cognition('./cognition_data')\n"
-        "    print(f'Loaded {len(cog)} cognition items')\n"
+        "    print(f'Loaded {len(cog)} cognition items from {_SOURCE.name}')\n"
     )
 
 

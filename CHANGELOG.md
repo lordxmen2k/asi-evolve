@@ -286,3 +286,12 @@ If you publish results:
 ### Fixed
 
 - **Bash resolution + diagnostic logging.** On Windows, `subprocess.Popen(["bash", ...])` may resolve to a bash that doesn't understand POSIX-style paths even after our cygpath conversion. v0.1.3 explicitly resolves bash.exe from `C:/Program Files/Git/bin/bash.exe` (the canonical Git Bash location) and adds stderr diagnostic logging so future failures show the exact path being passed.
+
+### Changed
+
+- **Auto-generated `init_cognition.py` now chunks the user's
+  `cognition.md` by markdown headings / paragraphs** instead of
+  dumping the entire file as a single 8000-char `CognitionItem`.
+  Per-round retrieval becomes fine-grained (1-3 chunk matches
+  instead of either the whole doc or nothing). Plus 2 unit tests.
+

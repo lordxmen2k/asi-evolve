@@ -424,6 +424,148 @@ If you have stale `experiments/<name>` folders inside
 v0.1.0–v0.1.3 runs, you can delete them — they were old symlinks that
 are no longer needed.
 
+#### I.7 — `--researcher-mode {diff,full}` for small local models
+
+The upstream Researcher's default diff mode (emit `<<<<<<< SEARCH /
+>>>>>>> REPLACE` blocks applied to the parent code) saves tokens on
+large files, but small local models like `qwen2.5-coder:7b` and
+`llama-3.1-8b` produce diffs whose search-text rarely matches the
+source — every round logs a `Search text not found` warning and forces
+a wasteful full-rewrite retry. Use full mode for local models:
+
+```bash
+asi-run --provider ollama --model qwen2.5-coder:7b \
+        --researcher-mode full ...   # ← skip diff mode for small models
+```
+
+Strong cloud models (MiniMax-M3) still default to `diff` and get
+better results from it.
+
+#### I.8 — Auto-injected program-interface block in `input.md`
+
+The wrapper now extracts the function signature and every dict-key
+access from `initial_program.py` using `ast` and regex, and prepends
+a `## Program Interface` section to the problem description. The LLM
+sees exactly what fields are valid on the function arguments, so it
+stops inventing nonexistent ones (e.g. `gpu_state["latency_budget_ms"]`)
+that crash at runtime with `KeyError`.
+
+Before the fix, qwen2.5-coder:7b on the `tiny_ml_v014` scheduler
+problem kept producing candidates that referenced
+`gpu_state["latency_budget_ms"]` (which doesn't exist), scoring 0.0
+every round. With the auto-injected interface block, the LLM knows
+exactly what keys are available.
+
+You don't have to do anything — it's automatic. To preview the
+injected block, check `runs/<name>/experiments/<name>/input.md`
+after a run starts.
+
+#### I.9 — Duplicate-candidate warning
+
+When the LLM emits byte-identical code across consecutive rounds
+(small local models at `temperature=0` get stuck in a local minimum
+and copy themselves), the wrapper prints:
+
+```
+[asi-evolve] round 4: LLM produced a byte-identical candidate
+(3 prior copies in DB) (same as prior rounds: Foo V1, Foo V2, Foo V3).
+Try --temperature=0.7 or a stronger model.
+```
+
+This surfaces the underlying stagnation — from the score alone you
+can't tell whether the LLM is iterating or stuck. If you see this,
+the LLM is stuck; raise `--temperature` or switch to a stronger model.
+
+#### I.10 — Default temperature 0.3, fixed seed removed
+
+Combined with `temperature=0`, the hard-coded `seed=42` in the config
+made small local models produce byte-identical output round after
+round. v0.1.4 raises the default temperature to `0.3` (LLM breaks out
+of the local min) and removes the fixed seed (API uses fresh
+per-call sampling).
+
+Override for full determinism with strong cloud models:
+
+```bash
+asi-run --provider minimax --temperature 0.0 ...   # reproducible
+```
+
+#### I.11 — HTTP keepalive disabled (kills wedged-socket hangs)
+
+The default `httpx.Client` used by the OpenAI SDK pools TCP
+connections and reuses them across calls. On Windows +
+long-running sessions a connection can go half-open (firewall idle
+timeout, VPN reconnect, sleep/wake) without the kernel noticing —
+the next read blocks forever. v0.1.4 passes a custom `httpx.Client`
+with `max_keepalive_connections=0, keepalive_expiry=0` so every chat
+completion opens a fresh TCP connection. ~30ms handshake per call,
+zero wedged-socket hangs.
+
+#### I.12 — Console: zero eval-error noise
+
+Eval crashes (`KeyError`, `NameError`, `SyntaxError`, etc.) used to
+dump the full Python traceback to the user's console. v0.1.4
+shortens them to one line on stdout and writes the full traceback
+to `experiment_dir/logs/errors.log` for grep:
+
+```
+[Engineer] Eval failed: KeyError: 'latency_budget_ms'
+  → step_1/code:17
+```
+
+The full traceback (file/line/frame stack) is in `errors.log`.
+
+#### I.13 — Markdown code-fence stripping
+
+Some LLMs (qwen2.5-coder in full-rewrite mode, in particular) wrap
+their entire output in ```` ```python ... ````` fences. The Engineer
+wrote that verbatim to the candidate `code` file, and the eval
+script crashed on line 1 with `SyntaxError: invalid syntax`. v0.1.4
+strips leading/trailing fences (with or without language tag)
+before writing.
+
+#### I.14 — `FutureWarning: get_sentence_embedding_dimension`
+
+Modern sentence-transformers renamed the method to
+`get_embedding_dimension`. v0.1.4 calls the new name first and
+falls back to the old one, so the deprecation warning no longer
+pollutes every run console.
+
+#### I.15 — Local-provider silent exit 2 fixed
+
+When `--provider ollama` (or any other local provider) was used
+without the matching env var, the CLI exited 2 silently. Root cause:
+a stray indent meant `return 2` was inside the outer
+`if not args.api_key:` block rather than the inner `else:` (cloud)
+branch. Fixed: `return 2` now only fires for cloud providers
+without a key. Local providers fall through to `args.api_key =
+"EMPTY"`.
+
+#### I.16 — Daemon-thread Ctrl-C handler
+
+The Ctrl-C handler from v0.1.4 was unreliable on Windows + Git Bash:
+CPython can't deliver SIGINT while the main thread is blocked in a
+C-level `httpx` socket read. v0.1.4's `runner.run_with_interrupt()`
+runs the entire runner loop in a **daemon worker thread** so the main
+thread stays free to receive SIGINT. Second Ctrl-C calls
+`os._exit(130)` (the conventional exit code for SIGINT) so the
+interpreter exits immediately, killing the daemon worker with it.
+
+#### I.17 — Plateau doesn't tick on eval crashes
+
+When the LLM produced code that crashed at runtime (e.g. `KeyError`),
+the Engineer recorded `score=0.0` and the broken node was added
+to the DB. The wrapper then ticked the plateau counter because the
+score didn't improve — but the LLM didn't produce a worse solution,
+it produced broken code. v0.1.4 detects this case (`score=0.0 +
+results.temp.error` non-empty) and skips the plateau tick so the
+run budget isn't wasted on a single eval-script bug. You'll see:
+
+```
+[asi-evolve] round 2 eval crashed (score=0.0 + error in results);
+not ticking plateau
+```
+
 Both licenses ship in the wheel. PyPI users see only the README but both LICENSE files are bundled and visible from the package metadata.
 
 ---
