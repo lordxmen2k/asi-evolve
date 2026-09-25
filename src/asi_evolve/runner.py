@@ -398,9 +398,20 @@ def build_config(
             # wrapper-level retry loop with a 5s backoff gives the load
             # balancer time to route around a bad backend. Each retry
             # opens a fresh connection (max_keepalive_connections=0).
+            #
+            # max_retries=0: DO NOT let the OpenAI SDK retry internally.
+            # The SDK's internal retry uses ITS OWN exponential backoff
+            # (~2s, ~4s, ~8s...) without our per-phase httpx timeout
+            # enforcement, so a stuck connection can hang for 3+ minutes
+            # per internal retry → 9 minutes total per call with the
+            # SDK's max_retries=2 default. Disabling it means each call
+            # fails fast (per-phase httpx timeout bounds the hang) and
+            # the wrapper's retry_times=3 takes over with predictable
+            # 5s backoffs and fresh-TCP-per-attempt.
             "timeout": request_timeout,
             "retry_times": 3,
             "retry_delay": 5,
+            "max_retries": 0,
         },
         "logging": {
             "level": "INFO",
