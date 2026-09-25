@@ -118,7 +118,7 @@ The vendored upstream at `src/asi_evolve/_vendor/ASI_Evolve/` is **read-only fro
 
 ## Detailed walkthrough
 
-### A. Five working examples
+### A. Seven working examples
 
 Each example is a single Python file you can copy, save as `example.py`, and run end-to-end. The full source is below.
 
@@ -129,6 +129,8 @@ Each example is a single Python file you can copy, save as `example.py`, and run
 | 3 | `03_stop_conditions.py` | Plateau / max-hours / threshold / composite | no (stdlib) |
 | 4 | `04_cross_provider.py` | Same loop on 12 providers | no (config check) |
 | 5 | `05_eval_signal_check.py` | Catch a weak evaluator before burning 50 rounds | no (stdlib) |
+| 6 | `06_resilient_run.py` | `--inter-call-delay` + circuit breaker + plateau-on-fail | yes |
+| 7 | `07_local_model.py` | Ollama / LM Studio / llama.cpp / vLLM / KoboldCpp / textgen | yes |
 
 ### B. CLI anatomy (`asi-run --help`)
 
@@ -267,6 +269,96 @@ If you publish results from this package, cite both the upstream paper and (if u
 * **Wrapper code** (everything outside `src/asi_evolve/_vendor/`): MIT. See `LICENSE`.
 * **Vendored upstream**: Apache License 2.0. See `LICENSE-VENDORED`.
 * **Citation** requirements: see `NOTICE`.
+
+### I. New in v0.1.4 — runtime behavior changes you should know about
+
+These are user-visible behavior changes in v0.1.4 (vs v0.1.3). If you've been
+running v0.1.3 and the run looks different now, this section is why.
+
+#### I.1 — `--version` / `-V` no longer errors
+
+```bash
+$ asi-run --version
+asi-evolve 0.1.4
+
+$ asi-run -V
+asi-evolve 0.1.4
+```
+
+Both flags exit 0 with the formatted version string and short-circuit
+**before** required-arg validation. (Previously `asi-run --version`
+dumped full help + `error: the following arguments are required: ...`,
+which was a UX bug.)
+
+#### I.2 — Ctrl-C actually stops the run
+
+The previous version set a soft-stop flag at SIGINT but only checked it
+between rounds, so Ctrl-C during a 90-second LLM call would sit and
+wait for the call to drain. v0.1.4 does both:
+
+* **First Ctrl-C:** sets the soft-stop flag + prints
+  `[asi-evolve] Ctrl-C received — finishing current step and stopping
+  cleanly. Press Ctrl-C again to kill immediately.`
+* **Second Ctrl-C:** restores the default SIGINT handler and re-raises
+  `KeyboardInterrupt` — process exits with code **130** within ~1s,
+  even mid-LLM-call.
+
+Tested end-to-end via subprocess: broken API key + SIGINT after 15s
+yields exit code 130 within 30s.
+
+#### I.3 — Circuit breaker raises `CircuitBreakerTripped` mid-run
+
+When `--max-consecutive-connection-failures N` is hit (default 3), the
+runner stops with `StopReason("connection_failures", ...)` **without
+waiting for the current step to finish**. Previously the breaker only
+fired at loop boundaries; now it interrupts the current `pipeline.run()`
+call directly. Worst case before abort: ~3 × 9min retry budget = ~27min
+of dead network, vs infinite in v0.1.3.
+
+#### I.4 — Tracebacks go to `errors.log`, not stdout
+
+The framework's `Researcher failed:`, `Engineer failed:`, etc. errors
+used to dump a 30-line Python stack trace to the console every time
+something failed. v0.1.4 keeps one line on stdout:
+
+```
+[2026-09-25 09:21:48] [ERROR] Researcher failed: APIConnectionError: Connection error
+(full traceback: runs/my-run/experiments/my_run/logs/errors.log)
+```
+
+The full traceback is in `runs/my-run/experiments/my_run/logs/errors.log`.
+Look there when you need the stack.
+
+#### I.5 — Local-model servers auto-detect by URL
+
+asi-evolve now recognizes 6 popular local-model servers by their
+default ports — no `--provider` needed:
+
+| Family | Auto-detect URL | Default model |
+|---|---|---|
+| `ollama` | `localhost:11434` | `llama3.1:8b` |
+| `lmstudio` | `localhost:1234` | `local-model` |
+| `llamacpp` | `localhost:8080` | `gpt-3.5-turbo` |
+| `vllm` | `localhost:8000` | `meta-llama/Llama-3.1-8B-Instruct` |
+| `koboldcpp` | `localhost:5001` | `koboldcpp` |
+| `textgen` | `localhost:7860` | `text-generation-webui` |
+
+No API key needed — wrapper falls back to `"EMPTY"` automatically.
+See section F (provider matrix) and the FAQ entry below for full
+per-server recipes.
+
+#### I.6 — Run output dir is no longer inside the vendored package
+
+v0.1.0–v0.1.3 created a symlink inside the installed package's
+`experiments/` directory and made log messages say `Code written to
+...site-packages/asi_evolve/_vendor/...`. v0.1.4 uses a class-level
+override (`_Pipeline._asi_evolve_override_base_dir`) so writes go
+directly to your `--output` dir. The vendored tree is never touched.
+
+If you have stale `experiments/<name>` folders inside
+`site-packages/asi_evolve/_vendor/ASI_Evolve/experiments/` from old
+v0.1.0–v0.1.3 runs, you can delete them — they were old symlinks that
+are no longer needed.
 
 Both licenses ship in the wheel. PyPI users see only the README but both LICENSE files are bundled and visible from the package metadata.
 
