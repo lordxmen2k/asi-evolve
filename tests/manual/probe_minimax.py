@@ -79,13 +79,27 @@ def main() -> None:
         out["results"].append({"name": f"param-{list(params.keys())[0]}", **res})
         print_result(f"param-{list(params.keys())[0]}", res)
 
-    # 4. Long call (5s+ expected) — actually times out at the LLM
-    print("\nrunning long-thinking call (this may take 60-180s)...")
+    # 4. Long call — needs a prompt + budget that actually exercise
+    # the long-thinking path (60-180s). Simple prompts ("What is 2+2?")
+    # are answered in 1-2s even with reasoning_effort=high because the
+    # model has nothing to reason about. Use an open-ended prompt +
+    # large max_tokens + reasoning_effort=high.
+    print("\nrunning long-thinking call (this may take 30-180s)...")
+    long_prompt_text = (
+        "You are debugging a performance regression in a distributed GPU scheduler.\n"
+        "The throughput dropped 30% after a code change that added priority-aware batching.\n"
+        "Walk through 5 distinct hypotheses, one by one. For each hypothesis:\n"
+        "  - explain the failure mode with concrete numbers\n"
+        "  - describe how to verify it (commands, metrics, logs)\n"
+        "  - state a confidence (low/medium/high) and what would change your mind\n"
+        "Be specific — no hedging."
+    )
     res = _time(call_fn=lambda c: c.post(
         "/chat/completions",
-        json={"model": "MiniMax-M3", "messages": [{"role": "user", "content": "What is 2+2?"}],
-              "max_tokens": 500, "reasoning_effort": "high"},
-    ), timeout=300.0)
+        json={"model": "MiniMax-M3",
+              "messages": [{"role": "user", "content": long_prompt_text}],
+              "max_tokens": 8000, "reasoning_effort": "high"},
+    ), timeout=600.0)
     out["results"].append({"name": "long-thinking", **res})
     print_result("long-thinking", res)
 
@@ -100,9 +114,10 @@ def main() -> None:
     out["results"].append({"name": "long-prompt", **res})
     print_result("long-prompt", res)
 
-    # Write results
+    # Write results. force UTF-8 because Windows default is cp1252 and
+    # the response body can include emoji / Chinese characters.
     out_path = Path("probe_minimax.json")
-    out_path.write_text(json.dumps(out, indent=2, ensure_ascii=False))
+    out_path.write_text(json.dumps(out, indent=2, ensure_ascii=False), encoding="utf-8")
     print(f"\nResults written to {out_path}")
 
 
