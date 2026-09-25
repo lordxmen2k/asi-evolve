@@ -94,7 +94,51 @@ class EvolveLogger:
         self.logger.warning(msg)
 
     def error(self, msg: str):
+        """Log an error. In addition to the configured handlers, if `log_dir`
+        is set we ALSO append to ``log_dir/errors.log`` so the full error
+        tracebacks (which the framework writes via ``logger.error``) don't
+        clutter the run console. Run output stays a one-liner; full detail
+        lives in the file.
+        """
         self.logger.error(msg)
+        if self.log_dir is not None:
+            try:
+                errors_log = self.log_dir / "errors.log"
+                self.log_dir.mkdir(parents=True, exist_ok=True)
+                with open(errors_log, "a", encoding="utf-8") as fh:
+                    fh.write(f"[{self.logger.handlers[0].formatter.formatTime(self.logger.makeRecord('', 0, '', 0, msg, None, None)) if self.logger.handlers else ''}] {msg}\n")
+            except Exception:
+                # If file write fails (disk full, permissions), don't crash
+                pass
+
+    def error_trace(self, label: str, exc: BaseException, summary: str = ""):
+        """Log a one-line error summary to console and the full traceback to
+        ``log_dir/errors.log``. Preferred over ``error(traceback.format_exc())``
+        because the latter dumps the full Python stack to stdout, which makes
+        long runs unreadable.
+
+        Args:
+            label: short tag identifying what failed (e.g. "Researcher", "Engineer").
+            exc: the exception object.
+            summary: optional one-line summary. Defaults to
+                ``f"{label} failed: {type(exc).__name__}: {exc}"``.
+        """
+        if not summary:
+            summary = f"{label} failed: {type(exc).__name__}: {exc}"
+        # Console: one line + a pointer to the file
+        self.logger.error(f"{summary} (full traceback: {self.log_dir / 'errors.log' if self.log_dir else 'logs/errors.log'})")
+        # File: full traceback
+        if self.log_dir is not None:
+            try:
+                import traceback as _tb
+                self.log_dir.mkdir(parents=True, exist_ok=True)
+                errors_log = self.log_dir / "errors.log"
+                with open(errors_log, "a", encoding="utf-8") as fh:
+                    fh.write(f"\n--- {label} ({type(exc).__name__}) ---\n")
+                    fh.write(_tb.format_exception(type(exc), exc, exc.__traceback__))
+                    fh.write("\n")
+            except Exception:
+                pass
 
     def log_llm_call(self, call_info: Dict[str, Any]):
         """Record aggregate statistics for one LLM call."""

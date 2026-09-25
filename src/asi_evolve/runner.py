@@ -533,6 +533,7 @@ class Runner:
         # 7a. Apply v0.1.4 resilience knobs to the pipeline's shared LLMClient.
         # All agents (researcher, manager, engineer, analyzer) share the same
         # `pipeline.llm` instance, so one config wiring covers every call.
+        from asi_evolve._vendor.ASI_Evolve.utils.llm import CircuitBreakerTripped
         max_failures = self.opts.max_consecutive_connection_failures
         if hasattr(pipeline, "llm"):
             pipeline.llm.inter_call_delay_seconds = (
@@ -543,6 +544,10 @@ class Runner:
             def _on_connection_failure(count: int, error: BaseException):
                 if count >= max_failures:
                     self.request_stop()
+                    # Also set the per-LLMClient flag so the very next chat()
+                    # call raises CircuitBreakerTripped instead of going through
+                    # all 9 minutes of retries on a dead network.
+                    pipeline.llm._circuit_breaker_tripped = True
                     print(
                         f"[asi-evolve] circuit breaker tripped: "
                         f"{count} consecutive connection failures "
@@ -566,10 +571,39 @@ class Runner:
         # Cache the LLMClient reference for the loop below.
         pipeline_llm = getattr(pipeline, "llm", None)
 
-        # 8. Install signal handler so Ctrl-C requests a soft stop
+        # 8. Install signal handler so Ctrl-C actually stops the run.
+        # Without this, Ctrl-C during a 90s LLM call would sit and wait for
+        # the call to finish before the soft-stop flag is checked. We do two
+        # things:
+        #   (a) set _stop_requested so the round-loop exits cleanly,
+        #   (b) print a message so the user knows we received the signal.
+        # Second Ctrl-C escalates to KeyboardInterrupt so a stuck LLM call
+        # can be killed immediately rather than waiting for the upstream
+        # retry loop to drain.
         original_handler = signal.getsignal(signal.SIGINT)
+        sigint_count = [0]  # mutable cell for closure
+
         def _on_sigint(sig, frame):
-            self.request_stop()
+            sigint_count[0] += 1
+            self._stop_requested = True
+            if sigint_count[0] == 1:
+                print(
+                    "\n[asi-evolve] Ctrl-C received — finishing current step "
+                    "and stopping cleanly. Press Ctrl-C again to kill immediately.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            else:
+                print(
+                    "\n[asi-evolve] Second Ctrl-C — escalating to hard kill.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                # Restore default handler so a third Ctrl-C terminates the
+                # process via Python's normal KeyboardInterrupt path.
+                signal.signal(signal.SIGINT, original_handler)
+                raise KeyboardInterrupt()
+
         signal.signal(signal.SIGINT, _on_sigint)
         try:
             # 9. Run the loop one round at a time so we can check stop conditions
@@ -589,6 +623,14 @@ class Runner:
                         max_steps=1,
                         eval_script=str(abs_eval_script or (exp_dir / "eval.sh")),
                         sample_n=self.opts.sample_n,
+                    )
+                except CircuitBreakerTripped as cb_exc:
+                    # Connection-failure circuit breaker tripped — exit
+                    # immediately with a clean StopReason instead of waiting
+                    # for the loop boundary.
+                    return StopReason(
+                        "connection_failures",
+                        str(cb_exc),
                     )
                 except Exception as step_exc:
                     print(

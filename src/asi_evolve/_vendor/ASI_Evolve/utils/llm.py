@@ -37,6 +37,15 @@ def _is_connection_error(exc: BaseException) -> bool:
     return False
 
 
+class CircuitBreakerTripped(Exception):
+    """Raised by `LLMClient.chat()` when the connection-failure counter has
+    tripped the user-configured circuit breaker. The runner catches this
+    to break out of `pipeline.run()` immediately instead of waiting for
+    the next loop boundary.
+    """
+    pass
+
+
 class LLMClient:
     """
     Thin wrapper over an OpenAI-compatible chat-completions client.
@@ -86,6 +95,7 @@ class LLMClient:
         # asi-evolve v0.1.4 resilience knobs
         self.inter_call_delay_seconds: float = 0.0
         self.consecutive_connection_failures: int = 0
+        self._circuit_breaker_tripped: bool = False
         # callback invoked ONCE when a connection failure pushes the counter
         # past a user-supplied threshold. Set by asi_evolve.runner.Runner.
         self.connection_failure_handler = None
@@ -217,6 +227,15 @@ class LLMClient:
                     self.logger.warning(
                         f"connection_failure_handler raised: {cb_err}"
                     )
+            # If the handler tripped the circuit breaker (via the runner's
+            # `request_stop()` setting `_stop_requested`), re-raise as a
+            # CircuitBreakerTripped so the surrounding pipeline.run() exits
+            # immediately instead of waiting for the loop boundary.
+            if getattr(self, "_circuit_breaker_tripped", False):
+                raise CircuitBreakerTripped(
+                    f"{self.consecutive_connection_failures} consecutive "
+                    f"API connection failures (threshold reached)"
+                )
 
         raise last_error
 

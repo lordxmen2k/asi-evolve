@@ -442,3 +442,53 @@ class TestResilienceKnobs:
         reason = check_stop(cfg, state, 4)
         assert reason is not None
         assert reason.reason == "plateau"
+
+    def test_circuit_breaker_tripped_exception_exists(self):
+        """CircuitBreakerTripped is exposed on asi_evolve._vendor.ASI_Evolve.utils.llm."""
+        from asi_evolve._vendor.ASI_Evolve.utils.llm import (
+            CircuitBreakerTripped,
+        )
+        assert issubclass(CircuitBreakerTripped, Exception)
+        ex = CircuitBreakerTripped("3 consecutive failures")
+        assert "3 consecutive failures" in str(ex)
+
+    def test_circuit_breaker_raises_circuit_breakertripped(self):
+        """When _circuit_breaker_tripped is set on the LLMClient, a failed
+        chat() call re-raises CircuitBreakerTripped (not the underlying
+        APIConnectionError) so the runner can exit the loop immediately."""
+        from unittest.mock import MagicMock
+        from asi_evolve._vendor.ASI_Evolve.utils.llm import (
+            LLMClient,
+            CircuitBreakerTripped,
+        )
+
+        class APIConnectionError(Exception):
+            pass
+
+        client = LLMClient(
+            api_key="test", base_url="http://x", model="m",
+            retry_times=1, retry_delay=0,
+        )
+        client._circuit_breaker_tripped = True
+
+        class FailCompletions:
+            def create(self, **kwargs):
+                raise APIConnectionError("simulated drop")
+        fake = MagicMock()
+        fake.chat.completions = FailCompletions()
+        client.client = fake
+
+        with pytest.raises(CircuitBreakerTripped):
+            client.chat([{"role": "user", "content": "hi"}])
+
+    def test_ctrl_c_handler_request_stop(self):
+        """Runner.request_stop() flips the flag — used by the SIGINT handler."""
+        opts = RunOptions(
+            name="t", problem=Path("/tmp/x.md"),
+            initial_program=Path("/tmp/x.py"),
+            evaluator=Path("/tmp/x.py"),
+        )
+        runner = Runner(opts)
+        assert runner._stop_requested is False
+        runner.request_stop()
+        assert runner._stop_requested is True
