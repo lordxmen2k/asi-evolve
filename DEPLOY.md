@@ -19,25 +19,55 @@ python -m build            # builds dist/asi_evolve-X.Y.Z-py3-none-any.whl + sdi
 ```
 
 This produces:
-- `dist/asi_evolve-0.1.0-py3-none-any.whl` (~344 KB)
-- `dist/asi_evolve-0.1.0.tar.gz` (~243 KB)
+- `dist/asi_evolve-0.1.4-py3-none-any.whl` (~223 KB)
+- `dist/asi_evolve-0.1.4.tar.gz` (~252 KB)
 
-Build will print deprecation warnings about license classifier formats — those
-are harmless; pip is moving toward SPDX license expressions.
+**For Windows developers with multiple Python installs**, use the helper
+scripts in the repo root instead of raw `python -m build`:
+
+```bash
+./install.sh            # Git Bash / Linux / macOS
+install.bat             # cmd.exe / Windows
+```
+
+The helper scripts:
+1. Locate the active Python via `which python` (or `where python` on Windows)
+2. Build the wheel via `python -m build --no-isolation`
+3. Install via `python -m pip install --force-reinstall --no-user <wheel>`
+4. Verify with `python -m asi_evolve --version`
+
+The `--no-user` flag is critical on Windows when system site-packages is
+read-only — pip silently falls back to the user-site
+(`C:\Users\<you>\AppData\Roaming\Python\Python314\Scripts\`) without it,
+which isn't on PATH. The script always passes `--no-user` so this never
+happens.
+
+Build will NOT print deprecation warnings on modern setuptools (>=77) if
+you've removed the `License :: OSI Approved` classifier and use `license =
+"MIT"` (SPDX string) in `pyproject.toml`. v0.1.4 is already configured this
+way.
 
 ## Step 2: Verify the wheel locally
 
 ```bash
 # Create a fresh venv to test the wheel without polluting your env
 python -m venv /tmp/asi-eval-venv
-/tmp/asi-eval-venv/bin/pip install dist/asi_evolve-0.1.0-py3-none-any.whl
-/tmp/asi-eval-venv/bin/asi-run --help
+/tmp/asi-eval-venv/bin/pip install --no-user dist/asi_evolve-0.1.4-py3-none-any.whl
+/tmp/asi-eval-venv/bin/asi-run --version
+/tmp/asi-eval-venv/bin/python -m asi_evolve --version
 ```
 
-Verify the help output mentions:
+Both should print `asi-evolve 0.1.4`. If `asi-run` says "command not
+found" but `python -m asi_evolve` works, your pip fell back to the user-site
+— re-install with `--no-user`.
+
+Verify `asi-run --help` mentions:
 - `--problem`, `--initial`, `--evaluator`
-- `--provider`, `--thinking-effort-high`, `--thinking-effort-low`
+- `--provider` including all 19 choices (12 cloud + 6 local + openai-compat)
+- `--thinking-effort-high`, `--thinking-effort-low`
+- `--inter-call-delay`, `--max-consecutive-connection-failures` (v0.1.4)
 - `--serve`, `--plateau`, `--threshold`, `--max-hours`
+- `--version` / `-V` (v0.1.4)
 
 If any of these are missing, the package didn't include them — check
 `pyproject.toml [project.scripts]` and re-build.
@@ -49,7 +79,8 @@ pip install -e .[dev]
 pytest tests/ -v
 ```
 
-Expected: 68 passed (or whatever the count is for your version).
+Expected: 89 passed (test count is bumped each time we add a new feature or
+provider). v0.1.4 ships 89 tests across 4 files.
 
 ## Step 4: Authenticate with PyPI
 
@@ -91,7 +122,7 @@ twine upload dist/*
 
 For subsequent uploads (new versions of the same project):
 ```bash
-twine upload dist/asi_evolve-0.1.0*  # only this version
+twine upload dist/asi_evolve-0.1.4*  # only this version
 # or
 twine upload dist/*                  # uploads everything in dist/
 ```
@@ -107,15 +138,22 @@ already exists.
    `pyproject.toml` or `README.md` — make sure both match what you expect).
 4. Install from a fresh machine:
    ```bash
-   pip install asi-evolve
-   asi-run --help
+   pip install --no-user asi-evolve
+   asi-run --version                       # should print "asi-evolve 0.1.4"
+   python -m asi_evolve --version          # same
+   asi-run --help                          # lists all 19 providers + flags
    ```
+
+If `asi-run --version` returns "command not found" but
+`python -m asi_evolve --version` works, the user installed without
+`--no-user` and the entry point landed in the user-site. Re-install with
+`pip install --no-user --force-reinstall asi-evolve`.
 
 ## Step 7: Tag the release on GitHub
 
 ```bash
-git tag v0.1.0
-git push origin v0.1.0
+git tag v0.1.4
+git push origin v0.1.4
 ```
 
 This pairs the PyPI artifact with a GitHub release so future-you can find

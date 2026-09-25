@@ -30,37 +30,98 @@ In one round the loop improved the circle-packing score from `0.9598` to `2.2301
 
 ## Install
 
+asi-evolve is on PyPI. Standard install:
+
 ```bash
 pip install asi-evolve
 ```
 
 Requires Python 3.10+.
 
+> **If `pip install` lands scripts in a directory not on PATH** (you see
+> `WARNING: The script X.exe is installed in '...\AppData\Roaming\Python\...'
+> which is not on PATH`), your pip fell back to the user-site install
+> because system site-packages was read-only. Add `--no-user` to your
+> install command:
+>
+> ```bash
+> pip install --no-user asi-evolve
+> ```
+>
+> This puts the entry point (`asi-run.exe`) in your active Python's
+> `Scripts\` directory instead of the user-site. Or use `python -m pip
+> install --user false asi-evolve` to disable user-site globally.
+> See **FAQ — pip keeps installing to user-site** below for the full
+> explanation.
+
+After install, both `asi-run` (console script) and `python -m asi_evolve`
+work — they accept identical flags.
+
+```bash
+asi-run --version                      # asi-evolve 0.1.4
+python -m asi_evolve --version         # asi-evolve 0.1.4 (always uses the active Python)
+```
+
 ## The shortest possible workflow
 
-### Install (one command)
-
 ```bash
-# From the repo root — works with whatever Python is currently on PATH.
-# No venv required. No "which pip" guessing.
-./install.sh            # Git Bash / Linux / macOS
-install.bat             # cmd.exe / Windows
+# 1. Set your API key
+export MINIMAX_API_KEY=sk-...    # recommended default
+# or: export OPENAI_API_KEY=sk-...
+# or: any other --provider's key
+
+# 2. Drop three files: a problem, an initial candidate, an evaluator
+echo "Pack 26 circles in a unit square to maximize the sum of radii." > problem.md
+cp examples/_bundled/initial_program .   # noqa
+cp examples/_bundled/evaluator.py .       # noqa
+
+# 3. Run
+asi-run --problem problem.md --initial ./initial_program --evaluator ./evaluator.py
+
+# 4. Watch progress in the live dashboard
+asi-run --serve --port 5000 --problem problem.md --initial ./initial_program --evaluator ./evaluator.py
 ```
 
-The script builds the wheel and installs it via `python -m pip`, so it always lands in the **same Python that invoked it**. If you have multiple Python installs (system 3.14 + venv 3.11), just make sure the right one is first on PATH before running the script.
+The full source of all five example files is embedded later in this README — copy any one, save it as a `.py`, and run it end-to-end.
 
-### Run (canonical)
+### Installing from source (developer use only)
+
+> **Not for PyPI users.** The helper scripts in this section only exist in
+> the source repository at https://github.com/lordxmen2k/asi-evolve. If you
+> installed via `pip install asi-evolve` from PyPI, you don't need any of
+> this — you already have a working install.
+
+If you're working from a clone of the repo (developer or contributor workflow):
 
 ```bash
-# The "always works" entry point — uses whatever Python is currently invoked.
-# This is what to use when you're not sure which Python pip installed into.
-python -m asi_evolve --problem problem.md --initial init.py --evaluator eval.py
+git clone https://github.com/lordxmen2k/asi-evolve.git
+cd asi-evolve
 
-# Equivalent, IF your asi-run.exe is wired up to the right Python:
-asi-run --problem problem.md --initial init.py --evaluator eval.py
+# Git Bash / Linux / macOS — builds the wheel and installs via
+# `python -m pip install --no-user ...` so it always lands in the
+# active Python's site-packages, not the user-site fallback.
+./install.sh
 
-# Both accept the exact same flags. Use whichever your shell resolves.
+# cmd.exe / Windows
+install.bat
 ```
+
+What the helper scripts do (same thing, both shells):
+1. Locate the active Python via `which python` (or `where python` on Windows)
+2. Clean any previous `dist/`, `build/`, `*.egg-info/` directories
+3. Build the wheel via `python -m build --no-isolation`
+4. Install via `python -m pip install --force-reinstall --no-user <wheel>`
+5. Verify with `python -m asi_evolve --version`
+
+The `--no-user` flag is critical — without it, pip on a sandboxed Windows
+install (where system site-packages is read-only) silently falls back to
+installing scripts into `C:\Users\<you>\AppData\Roaming\Python\Python314\Scripts\`,
+which is NOT on PATH. The user gets a working `python -m asi_evolve` but a
+broken `asi-run.exe`. The `--no-user` flag prevents this fallback.
+
+**When `install.sh` falls back to `--no-deps`:** if PyPI is unreachable
+(network outage, sandbox without internet), the install still succeeds
+with `--no-deps`. You may need to install dependencies separately if so.
 
 ### Quick test
 
@@ -1842,8 +1903,46 @@ python -m asi_evolve --version        # confirm 0.1.4
 install.bat             # cmd.exe / Windows
 ```
 
-The helper builds the wheel and installs via `python -m pip` so it always
-lands in the Python that invoked the script.
+The helper builds the wheel and installs via `python -m pip install --no-user`
+so it always lands in the active Python's site-packages, never the user-site
+fallback (see next FAQ entry).
+
+**pip keeps installing to user-site (`C:\Users\<you>\AppData\Roaming\Python\Python314\`).**
+You'll know this is happening when `pip install` produces a first line like:
+
+```
+Defaulting to user installation because normal site-packages is not writeable
+```
+
+followed by `WARNING: The script asi-run.exe is installed in '...\AppData\Roaming\Python\Python314\Scripts\' which is not on PATH.` for every dependency.
+
+**Why this happens:** when system site-packages (`C:\Python314\Lib\site-packages\`) is read-only, pip falls back to the **user site** as a fallback install location. The user site is `C:\Users\<you>\AppData\Roaming\Python\Python314\Scripts\` — a directory that isn't on PATH, so the `asi-run.exe` it installs there is invisible to your shell.
+
+**The fix — pass `--no-user` to pip.** This tells pip to never fall back to the user-site:
+
+```bash
+# Standard PyPI install with --no-user
+pip install --no-user asi-evolve
+
+# Or with explicit Python:
+python -m pip install --no-user asi-evolve
+```
+
+Or disable user-site globally so you never hit this:
+
+```bash
+# One-time, machine-wide config:
+pip config set global.user false
+```
+
+After this, `pip install asi-evolve` puts `asi-run.exe` in your active
+Python's `Scripts\` directory (the one on PATH) instead of the user-site
+fallback.
+
+**Why this matters:** without `--no-user`, you can `pip install asi-evolve` successfully and `python -m asi_evolve` works fine, but typing `asi-run` returns "command not found" because the script is in a non-PATH directory. This is a pip behavior, not an asi-evolve bug — but it's confusing, so the wrapper's `install.sh`/`install.bat` scripts always pass `--no-user` for you.
+
+**I'm a developer working from a clone of the repo.** Where are the install scripts?
+The `install.sh` (Git Bash / Linux / macOS) and `install.bat` (cmd.exe / Windows) scripts live in the repo root at https://github.com/lordxmen2k/asi-evolve. They are NOT in the PyPI wheel — they're only useful when building from source. PyPI users don't need them; just `pip install asi-evolve` (preferably with `--no-user`).
 
 # License
 
