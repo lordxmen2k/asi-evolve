@@ -85,3 +85,45 @@ def test_pip_install_via_metadata():
     import asi_evolve
     assert hasattr(asi_evolve, "__version__")
     assert asi_evolve.__version__
+
+
+def test_python_m_asi_evolve():
+    """`python -m asi_evolve` is the canonical entry point — works regardless
+    of which Python has the asi-run.exe entry point installed. Solves the
+    'multiple Python installs on Windows' shadow problem.
+
+    This is the entry point the user should use when the asi-run.exe shim
+    lands in the wrong Python (e.g. system 3.14 vs venv 3.11).
+    """
+    result = subprocess.run(
+        [sys.executable, "-m", "asi_evolve", "--version"],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, (
+        f"`python -m asi_evolve --version` must exit 0, got {result.returncode}\n"
+        f"stdout: {result.stdout}\nstderr: {result.stderr}"
+    )
+    import asi_evolve
+    assert asi_evolve.__version__ in (result.stdout + result.stderr), (
+        f"expected version in output, got {result.stdout!r}"
+    )
+
+
+def test_python_m_asi_evolve_help():
+    """`python -m asi_evolve --help` lists all the v0.1.4 flags + providers."""
+    result = subprocess.run(
+        [sys.executable, "-m", "asi_evolve", "--help"],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0
+    out = result.stdout
+    # v0.1.4 resilience knobs
+    assert "--inter-call-delay" in out
+    assert "--max-consecutive-connection-failures" in out
+    # v0.1.4 local-model providers
+    assert "ollama" in out
+    assert "lmstudio" in out
+    assert "llamacpp" in out
+    assert "vllm" in out
+    assert "koboldcpp" in out
+    assert "textgen" in out

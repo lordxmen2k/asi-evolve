@@ -38,6 +38,32 @@ Requires Python 3.10+.
 
 ## The shortest possible workflow
 
+### Install (one command)
+
+```bash
+# From the repo root — works with whatever Python is currently on PATH.
+# No venv required. No "which pip" guessing.
+./install.sh            # Git Bash / Linux / macOS
+install.bat             # cmd.exe / Windows
+```
+
+The script builds the wheel and installs it via `python -m pip`, so it always lands in the **same Python that invoked it**. If you have multiple Python installs (system 3.14 + venv 3.11), just make sure the right one is first on PATH before running the script.
+
+### Run (canonical)
+
+```bash
+# The "always works" entry point — uses whatever Python is currently invoked.
+# This is what to use when you're not sure which Python pip installed into.
+python -m asi_evolve --problem problem.md --initial init.py --evaluator eval.py
+
+# Equivalent, IF your asi-run.exe is wired up to the right Python:
+asi-run --problem problem.md --initial init.py --evaluator eval.py
+
+# Both accept the exact same flags. Use whichever your shell resolves.
+```
+
+### Quick test
+
 ```bash
 # 1. Set your API key
 export MINIMAX_API_KEY=sk-...    # recommended default
@@ -50,10 +76,10 @@ cp examples/_bundled/initial_program .   # noqa
 cp examples/_bundled/evaluator.py .       # noqa
 
 # 3. Run
-asi-run --problem problem.md --initial ./initial_program --evaluator ./evaluator.py
+python -m asi_evolve --problem problem.md --initial ./initial_program --evaluator ./evaluator.py
 
 # 4. Watch progress in the live dashboard
-asi-run --serve --port 5000 --problem problem.md --initial ./initial_program --evaluator ./evaluator.py
+python -m asi_evolve --serve --port 5000 --problem problem.md --initial ./initial_program --evaluator ./evaluator.py
 ```
 
 The full source of all five example files is embedded later in this README — copy any one, save it as a `.py`, and run it end-to-end.
@@ -1785,6 +1811,39 @@ asi-run \
 ```
 
 No API key needed for any local server — the wrapper falls back to `"EMPTY"` automatically. For local inference, bump `--max-consecutive-connection-failures` to 5+ (local 70B models can take 30-60s per call, longer than cloud).
+
+**`asi-run` runs the wrong Python / I have multiple Pythons installed.**
+This happens when you have multiple Python installs (e.g. system 3.14 at `C:\Python314\` and a venv 3.11) and `pip install` lands the wheel in whichever Python `pip` happens to resolve to. The `[project.scripts]` entry point `asi-run.exe` then lives in that Python's `Scripts\` dir, but your shell's `asi-run` may resolve to a different Python's `.exe`.
+
+**The foolproof fix — use `python -m asi_evolve` instead.** This always uses whichever Python you actually invoke, regardless of which `pip` or `asi-run.exe` is on PATH:
+
+```bash
+# Use the Python you MEAN to use:
+python -m asi_evolve --version                # exit 0 with version
+python -m asi_evolve --problem ... --initial ... --evaluator ...
+
+# If you have multiple Pythons, pick explicitly:
+C:/Python314/python.exe -m asi_evolve --version
+/g/work/asi-evolve/asi-evolve/.venv/Scripts/python.exe -m asi_evolve --version
+```
+
+**For reinstalling into the right Python**, use `python -m pip install` so pip goes to the same Python:
+
+```bash
+# Always use `python -m pip` so pip targets the current Python:
+python -m pip install --force-reinstall ./dist/asi_evolve-0.1.4-py3-none-any.whl
+python -m asi_evolve --version        # confirm 0.1.4
+```
+
+**Or use the helper script** — it handles everything:
+
+```bash
+./install.sh            # Git Bash / Linux / macOS
+install.bat             # cmd.exe / Windows
+```
+
+The helper builds the wheel and installs via `python -m pip` so it always
+lands in the Python that invoked the script.
 
 # License
 
