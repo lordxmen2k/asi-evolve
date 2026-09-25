@@ -653,3 +653,127 @@ class TestShortenEvalError:
         stderr = "just some random text\nno exception here\nlast line"
         out = _shorten_eval_error(stderr)
         assert "last line" in out
+
+
+class TestExtractProgramInterface:
+    """Tests for _extract_program_interface() — auto-extracts the
+    function signature and dict-key accesses from initial_program.py
+    and renders them as a markdown block the LLM prompt can use."""
+
+    def test_extracts_signature_and_keys(self, tmp_path):
+        from asi_evolve.runner import _extract_program_interface
+        program = tmp_path / "schedule.py"
+        program.write_text(
+            'def schedule(queue, gpu_state):\n'
+            '    """Pick which requests to batch."""\n'
+            '    budget = gpu_state["memory_budget_gb"]\n'
+            '    footprints = gpu_state["model_footprint_gb"]\n'
+            '    for req in queue:\n'
+            '        if req["model_id"] not in used_models:\n'
+            '            cost = footprints.get(req["model_id"], 1.0)\n'
+            '        enqueue = req.get("enqueue_iter", 0)\n'
+        )
+        out = _extract_program_interface(program)
+        assert "def schedule(queue, gpu_state)" in out
+        # gpu_state keys
+        assert "memory_budget_gb" in out
+        assert "model_footprint_gb" in out
+        # queue keys (from req[])
+        assert "model_id" in out
+        assert "enqueue_iter" in out
+
+    def test_handles_missing_file(self, tmp_path):
+        from asi_evolve.runner import _extract_program_interface
+        out = _extract_program_interface(tmp_path / "nonexistent.py")
+        assert out == ""
+
+    def test_handles_syntax_error(self, tmp_path):
+        from asi_evolve.runner import _extract_program_interface
+        program = tmp_path / "broken.py"
+        program.write_text("def schedule(:\n    pass\n")
+        out = _extract_program_interface(program)
+        assert out == ""
+
+    def test_skips_main_guard(self, tmp_path):
+        """Only the named function should be picked, not __main__ blocks."""
+        from asi_evolve.runner import _extract_program_interface
+        program = tmp_path / "p.py"
+        program.write_text(
+            'def schedule(queue):\n'
+            '    return [r["id"] for r in queue]\n'
+            '\n'
+            'if __name__ == "__main__":\n'
+            '    print(schedule([]))\n'
+        )
+        out = _extract_program_interface(program)
+        assert "def schedule(queue)" in out
+        assert "print(schedule" not in out  # __main__ guard excluded
+
+
+class TestDuplicateDetection:
+    """Tests for _print_duplicate_warning() — detects when the LLM
+    produces byte-identical candidates across rounds."""
+
+    def test_warns_on_duplicate(self, capsys):
+        from asi_evolve.runner import _print_duplicate_warning
+
+        # Mock pipeline.database with two nodes having identical code
+        class _Node:
+            def __init__(self, id, name, code):
+                self.id = id
+                self.name = name
+                self.code = code
+
+        class _DB:
+            def get_all(self):
+                return [
+                    _Node(0, "initial_program", "def f(): return 1"),
+                    _Node(1, "Foo V1", "def f(): return 1"),  # identical
+                    _Node(2, "Foo V2", "def f(): return 1"),  # identical
+                ]
+
+        class _Pipeline:
+            database = _DB()
+
+        _print_duplicate_warning(_Pipeline(), current_round=3)
+        captured = capsys.readouterr()
+        assert "byte-identical" in captured.err
+        assert "Foo V1" in captured.err or "Foo V2" in captured.err
+
+    def test_silent_on_unique_codes(self, capsys):
+        from asi_evolve.runner import _print_duplicate_warning
+
+        class _Node:
+            def __init__(self, id, name, code):
+                self.id = id
+                self.name = name
+                self.code = code
+
+        class _DB:
+            def get_all(self):
+                return [
+                    _Node(0, "initial_program", "def f(): return 1"),
+                    _Node(1, "Better", "def f(): return 2"),
+                    _Node(2, "Even better", "def f(): return 3"),
+                ]
+
+        class _Pipeline:
+            database = _DB()
+
+        _print_duplicate_warning(_Pipeline(), current_round=3)
+        captured = capsys.readouterr()
+        assert "byte-identical" not in captured.err
+
+    def test_silent_on_empty_db(self, capsys):
+        from asi_evolve.runner import _print_duplicate_warning
+
+        class _DB:
+            def get_all(self):
+                return []
+
+        class _Pipeline:
+            database = _DB()
+
+        _print_duplicate_warning(_Pipeline(), current_round=1)
+        captured = capsys.readouterr()
+        assert "byte-identical" not in captured.err

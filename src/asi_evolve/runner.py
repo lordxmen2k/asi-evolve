@@ -17,6 +17,7 @@ Everything else delegates to the vendored `Pipeline` class.
 """
 from __future__ import annotations
 
+import ast
 import json
 import os
 import re
@@ -68,8 +69,24 @@ def build_experiment_folder(
     exp_dir.mkdir(parents=True, exist_ok=True)
     (exp_dir / "steps").mkdir(exist_ok=True)
 
-    # input.md
-    _copy_text_file(problem, exp_dir / "input.md")
+    # input.md — auto-prepend the extracted program interface so the LLM
+    # knows what fields exist on the function parameters. Without this,
+    # small local models (qwen2.5-coder, llama-3.1) invent fields like
+    # "latency_budget_ms" that don't exist in the evaluator, and the
+    # candidate crashes at runtime with a KeyError. The interface block
+    # is appended to the user's problem.md, not replacing it.
+    try:
+        problem_text = Path(problem).read_text(encoding="utf-8")
+    except FileNotFoundError:
+        raise FileNotFoundError(
+            f"asi-evolve: input file not found: {problem}\n"
+            f"  Tip: pass absolute paths or paths relative to the run dir."
+        )
+    interface_block = _extract_program_interface(initial_program)
+    augmented_input = problem_text
+    if interface_block:
+        augmented_input = problem_text.rstrip() + "\n\n" + interface_block
+    (exp_dir / "input.md").write_text(augmented_input, encoding="utf-8")
 
     # initial_program
     _copy_text_file(initial_program, exp_dir / "initial_program")
@@ -136,6 +153,117 @@ def _copy_text_file(src: str | Path, dst: Path) -> None:
     if src.is_dir():
         raise IsADirectoryError(f"asi-evolve: expected file, got directory: {src}")
     shutil.copy2(src, dst)
+
+
+def _extract_program_interface(initial_program: Path) -> str:
+    """Extract the function signature and dict-key accesses from the
+    initial program and return a markdown block the LLM can use.
+
+    Without this, a 7B model on a small local LLM (qwen2.5-coder, llama-3.1)
+    has to guess what fields exist on the function parameters just from
+    reading the source. Worse, the LLM INVENTS new fields (e.g.
+    `gpu_state["latency_budget_ms"]`) that don't actually exist in the
+    evaluator, so the candidate crashes at runtime with a KeyError.
+
+    What we extract:
+    * Top-level `def schedule(...)` (or whatever the function name is)
+      signature with all positional args + their inferred types
+    * All `arg["key"]` and `arg.get("key")` accesses found in the
+      function body — these are the valid dict keys the candidate
+      must use, and the keys it must NOT touch are anything else.
+    """
+    src = Path(initial_program)
+    if not src.exists():
+        return ""
+    try:
+        code = src.read_text(encoding="utf-8")
+    except Exception:
+        return ""
+
+    # 1. Parse the source code
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return ""
+
+    # 2. Find the main function (heuristic: first top-level FunctionDef
+    # whose name is not __main__, OR if there's exactly one, use it).
+    funcs = [n for n in tree.body if isinstance(n, ast.FunctionDef)
+             and n.name != "__main__"]
+    if not funcs:
+        # No function found at all — fall back to top-level statements
+        return ""
+    func = funcs[0]
+
+    # 3. Build the signature string
+    args_src = ast.unparse(func.args)
+    sig_line = f"def {func.name}({args_src}):"
+
+    # 4. Walk the function body looking for dict-key accesses.
+    # We need to capture keys accessed via:
+    #   (a) direct dict-index: gpu_state["memory_budget_gb"]
+    #   (b) dict.get: footprints.get("model_id", default)
+    #   (c) loop-var indexing inside a for-loop over an arg:
+    #         for req in queue:
+    #             req["model_id"]   →  this is a key on `queue`'s items
+    # For (c), we track which loop variables are bound to which args
+    # by inspecting `for x in y` patterns inside the function.
+    arg_names = {a.arg for a in func.args.args}
+
+    # Track loop var → source arg mappings
+    loop_var_to_arg: dict[str, str] = {}
+    for node in ast.walk(func):
+        if isinstance(node, ast.For):
+            if (isinstance(node.target, ast.Name)
+                    and isinstance(node.iter, ast.Name)
+                    and node.iter.id in arg_names):
+                loop_var_to_arg[node.target.id] = node.iter.id
+
+    key_accesses: dict[str, set[str]] = {a: set() for a in arg_names}
+
+    _DICT_INDEX = re.compile(r'([a-zA-Z_][a-zA-Z_0-9]*)\s*\[\s*["\']([^"\']+)["\']\s*\]')
+    _DICT_GET = re.compile(r'([a-zA-Z_][a-zA-Z_0-9]*)\s*\.get\s*\(\s*["\']([^"\']+)["\']')
+
+    for line in code.splitlines():
+        if line.strip().startswith("#"):
+            continue
+        for m in _DICT_INDEX.finditer(line):
+            var, key = m.group(1), m.group(2)
+            # Direct access on an arg
+            if var in arg_names:
+                key_accesses[var].add(key)
+            # Access via a loop variable — attribute to that loop var's source arg
+            elif var in loop_var_to_arg:
+                key_accesses[loop_var_to_arg[var]].add(key)
+        for m in _DICT_GET.finditer(line):
+            var, key = m.group(1), m.group(2)
+            if var in arg_names:
+                key_accesses[var].add(key)
+            elif var in loop_var_to_arg:
+                key_accesses[loop_var_to_arg[var]].add(key)
+
+    # 5. Render as markdown
+    lines = ["## Program Interface (auto-extracted from initial_program.py)",
+             "",
+             "Your candidate MUST use the same function signature and the "
+             "dict keys listed below. Anything not listed here is INVALID and "
+             "will make your candidate crash at runtime with a KeyError.",
+             "",
+             f"**Signature**: `{sig_line}`",
+             ""]
+    for arg_name in arg_names:
+        keys = sorted(key_accesses[arg_name])
+        if keys:
+            keys_str = ", ".join(f'`"{k}"`' for k in keys)
+            lines.append(f"**{arg_name} keys**: {keys_str}")
+        else:
+            lines.append(f"**{arg_name}**: (no dict-key accesses found — "
+                         "the parameter may be a list, scalar, or other type)")
+    lines.append("")
+    lines.append("**Return**: the function returns a value (your candidate "
+                 "must also return a value of the same type).")
+    lines.append("")
+    return "\n".join(lines)
 
 
 def _make_cognition_init_stub(cognition_src: Path) -> str:
@@ -766,6 +894,16 @@ class Runner:
                     # raised and steps where pipeline.step didn't advance.
                     state.rounds_since_improvement += 1
 
+                # v0.1.4 patch: detect when the LLM keeps producing the
+                # byte-identical candidate. Small local models at low
+                # temperature get stuck in a local minimum and re-emit
+                # the same code round after round, which the user can't
+                # tell from the score alone (score is identical, name is
+                # identical, only the underlying code is the same).
+                # Surface this so the user knows what's happening.
+                if step_after > step_before:
+                    _print_duplicate_warning(pipeline, rounds_done)
+
             # v0.1.4: also tick the plateau on round_failed steps where
             # the pipeline didn't even produce a node.
             if step_after == step_before:
@@ -823,6 +961,59 @@ def _node_eval_failed(pipeline) -> bool:
         return bool(temp.get("error"))
     except Exception:
         return False
+
+
+def _print_duplicate_warning(pipeline, current_round: int) -> None:
+    """Detect if the latest node is byte-identical to a previous node.
+
+    Small local models at low temperature get stuck in a local minimum
+    and re-emit the same code round after round. The score stays flat
+    because it's the same code evaluated the same way. The user can't
+    tell from the score alone — only the underlying source files look
+    identical. Surface a clear warning so the user can either raise
+    --temperature or change providers.
+    """
+    try:
+        db = getattr(pipeline, "database", None)
+        if db is None:
+            return
+        all_nodes = db.get_all() if hasattr(db, "get_all") else list(db)
+        if len(all_nodes) < 2:
+            return
+        # Sort by id so the latest is last
+        all_nodes = sorted(all_nodes, key=lambda n: getattr(n, "id", 0) or 0)
+        latest = all_nodes[-1]
+        latest_code = (getattr(latest, "code", "") or "").strip()
+        if not latest_code:
+            return
+
+        # Find prior nodes with byte-identical code
+        dupes = []
+        for prior in all_nodes[:-1]:
+            prior_code = (getattr(prior, "code", "") or "").strip()
+            if prior_code and prior_code == latest_code:
+                dupes.append(prior)
+        if not dupes:
+            return
+
+        # Get the names so the user can recognize them
+        prior_names = [n.name for n in dupes[-3:]]  # show last 3
+        suffix = (
+            f" (same as prior rounds: {', '.join(prior_names)})"
+            if prior_names
+            else ""
+        )
+        print(
+            f"[asi-evolve] round {current_round}: LLM produced a "
+            f"byte-identical candidate ({len(dupes)} prior copies in DB)"
+            f"{suffix}. "
+            f"Try --temperature=0.7 or a stronger model.",
+            file=sys.stderr,
+            flush=True,
+        )
+    except Exception:
+        # Detection is best-effort — never crash the run for a warning
+        pass
 
 
 
