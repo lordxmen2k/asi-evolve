@@ -341,7 +341,12 @@ Examples:
     print(f"[asi-evolve] output={options.output_dir}", file=sys.stderr)
 
     try:
-        reason: StopReason = runner.run()
+        # run_with_interrupt() handles Ctrl-C via a daemon worker thread +
+        # main-thread SIGINT polling. On Windows + Git Bash this is the
+        # only reliable way to interrupt a blocked C-level syscall
+        # (httpx socket read). First Ctrl-C requests clean stop; second
+        # Ctrl-C calls os._exit(130) which kills the process immediately.
+        reason: StopReason = runner.run_with_interrupt()
     except KeyboardInterrupt:
         print("\n[asi-evolve] interrupted by user", file=sys.stderr)
         return 130

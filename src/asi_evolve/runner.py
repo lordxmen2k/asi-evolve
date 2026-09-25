@@ -24,10 +24,11 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional, Callable, Any
+from typing import Optional, Callable, Any, List
 
 # Lazy imports — the vendored upstream pulls in faiss, torch, sentence-transformers
 # which take ~20s to load. Defer to inside Runner.run() so --help stays fast.
@@ -453,6 +454,77 @@ class Runner:
     def request_stop(self) -> None:
         """Set the soft-stop flag. The current round will finish, then the loop exits."""
         self._stop_requested = True
+        # Also flip the per-LLMClient flag so any in-flight chat() retry loop
+        # bails out at the top of its next iteration. This makes Ctrl-C
+        # actually interrupt a blocking httpx call on Windows + Git Bash,
+        # where the C-level syscall can hold Python's signal handler hostage.
+        if hasattr(self, "_llm_client") and self._llm_client is not None:
+            self._llm_client._stop_requested = True
+
+    def run_with_interrupt(self) -> StopReason:
+        """Run with Windows-safe Ctrl-C handling.
+
+        Wraps `self.run()` in a daemon worker thread + main-thread signal
+        polling. On Windows + Git Bash, signal.signal() registers the
+        handler but Python can't deliver SIGINT while the main thread is
+        blocked inside a C-level syscall (e.g. an httpx socket read).
+        Running the loop in a daemon thread lets the main thread receive
+        the signal, set the stop flag, and (on second Ctrl-C) call
+        os._exit(130) to force-terminate the process — the daemon
+        thread is killed automatically when the interpreter exits.
+
+        Returns whatever `self.run()` returns. Same StopReason types.
+        """
+        original_handler = signal.getsignal(signal.SIGINT)
+        result_box: List[StopReason] = []
+        exception_box: List[BaseException] = []
+        done = threading.Event()
+        sigint_count = [0]
+
+        def _worker():
+            try:
+                result_box.append(self.run())
+            except BaseException as e:
+                exception_box.append(e)
+            finally:
+                done.set()
+
+        def _on_sigint(sig, frame):
+            sigint_count[0] += 1
+            self.request_stop()
+            if sigint_count[0] == 1:
+                print(
+                    "\n[asi-evolve] Ctrl-C received — finishing current step "
+                    "and stopping cleanly. Press Ctrl-C again to force quit.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            else:
+                print(
+                    "\n[asi-evolve] Second Ctrl-C — force quit (exit 130).",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                # daemon=True means the interpreter exit kills the worker
+                # thread with it. os._exit bypasses all Python-level cleanup
+                # (atexit, finally blocks) but is the only reliable way out
+                # of a blocked C-level syscall on Windows.
+                os._exit(130)
+
+        thread = threading.Thread(target=_worker, daemon=True)
+        signal.signal(signal.SIGINT, _on_sigint)
+        thread.start()
+        try:
+            # Poll instead of thread.join() — join() can also swallow the
+            # second SIGINT while blocked on Windows.
+            while not done.wait(timeout=0.2):
+                pass
+        finally:
+            signal.signal(signal.SIGINT, original_handler)
+
+        if exception_box:
+            raise exception_box[0]
+        return result_box[0] if result_box else StopReason("user_request", "interrupted before result")
 
     def run(self) -> StopReason:
         """Execute the full loop. Returns a StopReason describing why it stopped."""
@@ -540,6 +612,11 @@ class Runner:
                 self.opts.inter_call_delay_seconds
             )
             pipeline.llm.consecutive_connection_failures = 0
+            # Wire the runner's _stop_requested flag onto the LLMClient so the
+            # chat() retry loop can bail out on Ctrl-C even when a single
+            # httpx call is blocked at the C level (Windows + Git Bash).
+            pipeline.llm._stop_requested = False
+            self._llm_client = pipeline.llm  # keep a ref so request_stop() can flip it
 
             def _on_connection_failure(count: int, error: BaseException):
                 if count >= max_failures:
@@ -577,9 +654,13 @@ class Runner:
         # things:
         #   (a) set _stop_requested so the round-loop exits cleanly,
         #   (b) print a message so the user knows we received the signal.
-        # Second Ctrl-C escalates to KeyboardInterrupt so a stuck LLM call
-        # can be killed immediately rather than waiting for the upstream
-        # retry loop to drain.
+        # Second Ctrl-C escalates to os._exit(130) (128 + SIGINT=2) so a
+        # stuck LLM call gets killed immediately. KeyboardInterrupt from a
+        # signal handler CANNOT interrupt a C-level httpx socket read on
+        # Windows + Git Bash — the signal won't be delivered until the call
+        # returns. os._exit() bypasses Python's interpreter entirely and
+        # terminates the process, which is the only reliable way out of a
+        # blocked syscall on Windows.
         original_handler = signal.getsignal(signal.SIGINT)
         sigint_count = [0]  # mutable cell for closure
 
@@ -595,14 +676,17 @@ class Runner:
                 )
             else:
                 print(
-                    "\n[asi-evolve] Second Ctrl-C — escalating to hard kill.",
+                    "\n[asi-evolve] Second Ctrl-C — hard kill (exit 130).",
                     file=sys.stderr,
                     flush=True,
                 )
-                # Restore default handler so a third Ctrl-C terminates the
-                # process via Python's normal KeyboardInterrupt path.
-                signal.signal(signal.SIGINT, original_handler)
-                raise KeyboardInterrupt()
+                # Force-terminate the process. Bypasses all Python-level
+                # cleanup (atexit handlers, finally blocks, etc.) but is
+                # the only way to escape a blocked C-level syscall on
+                # Windows + Git Bash. Exit code 130 = 128 + SIGINT(2), the
+                # standard convention for "interrupted by Ctrl-C".
+                import os as _os
+                _os._exit(130)
 
         signal.signal(signal.SIGINT, _on_sigint)
         try:
