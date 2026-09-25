@@ -31,7 +31,14 @@ class EmbeddingService:
             )
 
         self.model = SentenceTransformer(model_name, device=device)
-        self.dimension = self.model.get_sentence_embedding_dimension()
+        # v0.1.4 patch: use get_embedding_dimension (the new name) and
+        # fall back to the deprecated method when running against an
+        # older sentence-transformers that doesn't have the new method
+        # yet. Avoids the FutureWarning on every .asi-evolve run.
+        dim_getter = getattr(self.model, "get_embedding_dimension", None)
+        if dim_getter is None:
+            dim_getter = self.model.get_sentence_embedding_dimension
+        self.dimension = dim_getter()
 
     def encode(
         self,

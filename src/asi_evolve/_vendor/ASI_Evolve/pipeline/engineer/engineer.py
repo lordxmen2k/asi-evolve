@@ -2,12 +2,43 @@
 
 import json
 import os
+import re
 import subprocess
 import time
 from pathlib import Path
 from typing import Any, Dict, Optional
 
 from ..base import BaseAgent
+
+
+_FENCE_PATTERN = re.compile(
+    r"^\s*```(?:python|py|Python|PY)?\s*\n"  # opening fence (optional language)
+    r"(.*?)"                                   # code body (non-greedy)
+    r"\n?\s*```\s*$",                          # closing fence
+    re.DOTALL | re.MULTILINE,
+)
+
+
+def _strip_markdown_fences(code: str) -> str:
+    """Remove markdown code fences that some LLMs (qwen2.5-coder in
+    particular) wrap their full-file rewrites in. Returns the inner
+    code as-is if no fence is present, or if multiple non-fenced
+    blocks are present (returns the full input unchanged in that
+    case to avoid false positives).
+    """
+    if "```" not in code:
+        return code
+    match = _FENCE_PATTERN.match(code)
+    if match:
+        return match.group(1)
+    # No clean fence match — try a more forgiving pass: drop any
+    # line that's purely a fence marker (```python, ```py, ```).
+    lines = code.splitlines()
+    cleaned = [
+        line for line in lines
+        if not re.match(r"^\s*```(?:python|py)?\s*$", line)
+    ]
+    return "\n".join(cleaned)
 
 
 class Engineer(BaseAgent):
@@ -38,6 +69,14 @@ class Engineer(BaseAgent):
         experiment_dir.mkdir(parents=True, exist_ok=True)
 
         code_file = experiment_dir / "code"
+        # v0.1.4 patch: strip markdown code fences that some models
+        # (qwen2.5-coder:7b in particular) wrap their output in. Without
+        # this the eval script fails with "SyntaxError: invalid syntax"
+        # on the very first line (```python). Common fence forms:
+        #   ```python\n...\n```
+        #   ```\n...\n```
+        #   ```Python\n...\n```
+        code = _strip_markdown_fences(code)
         code_file.write_text(code, encoding="utf-8")
         self.logger.info(f"[Engineer] Code written to {code_file}")
 

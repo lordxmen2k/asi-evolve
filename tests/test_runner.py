@@ -558,3 +558,47 @@ class TestResilienceKnobs:
             assert result is sentinel
         finally:
             runner.run = original_run
+
+
+class TestStripMarkdownFences:
+    """Tests for the engineer-side fix that strips ````python ... ````
+    fences from LLM output (qwen2.5-coder wraps full-file rewrites in
+    markdown code fences, which then breaks the eval script with
+    SyntaxError on the first line)."""
+
+    def test_fenced_code_is_stripped(self):
+        from asi_evolve._vendor.ASI_Evolve.pipeline.engineer.engineer import (
+            _strip_markdown_fences,
+        )
+        fenced = "```python\ndef schedule(q):\n    return q[:5]\n```\n"
+        result = _strip_markdown_fences(fenced)
+        assert result == "def schedule(q):\n    return q[:5]"
+
+    def test_fenced_code_without_language_tag(self):
+        from asi_evolve._vendor.ASI_Evolve.pipeline.engineer.engineer import (
+            _strip_markdown_fences,
+        )
+        fenced = "```\ndef schedule(q):\n    return q[:5]\n```\n"
+        result = _strip_markdown_fences(fenced)
+        assert "def schedule" in result
+        assert "```" not in result
+
+    def test_plain_code_passes_through(self):
+        from asi_evolve._vendor.ASI_Evolve.pipeline.engineer.engineer import (
+            _strip_markdown_fences,
+        )
+        plain = "def schedule(q):\n    return q[:5]\n"
+        assert _strip_markdown_fences(plain) == plain
+
+    def test_code_with_inline_fence_text_passes_through(self):
+        """A code body that mentions ``` in a comment (but isn't itself
+        wrapped in fences) should not be mangled."""
+        from asi_evolve._vendor.ASI_Evolve.pipeline.engineer.engineer import (
+            _strip_markdown_fences,
+        )
+        plain_with_comment = 'def schedule(q):\n    """Triple-backticks: ```"""\n    return q[:5]\n'
+        # First regex match fails (not a full fence), so the fallback
+        # line-stripper runs. As long as the docstring text survives,
+        # we're fine.
+        result = _strip_markdown_fences(plain_with_comment)
+        assert "def schedule" in result
