@@ -295,3 +295,37 @@ If you publish results:
   Per-round retrieval becomes fine-grained (1-3 chunk matches
   instead of either the whole doc or nothing). Plus 2 unit tests.
 
+
+### Network probe — MiniMax-M3 endpoint characterization (2026-09-25)
+
+Before debugging the user's connection errors, we probed `api.minimax.io`
+directly with `curl` + Python `httpx` to characterize the endpoint
+without an LLM making calls.
+
+Findings (without auth, so we couldn't probe long-call paths, but we
+mapped the failure surface):
+
+* **Reverse proxy**: `server: istio-envoy`. The endpoint is fronted
+  by an Istio/Envoy gateway (Alibaba Cloud). Confirms there is a
+  reverse-proxy layer between the client and MiniMax.
+* **TLS**: TLSv1.3 + HTTP/2. Cert valid 1 day. Issuer: ack-agent-identity-proxy.
+* **Latency floor**: ~50-100ms for auth-fail round-trip.
+* **No rate-limiting on auth-fail**: 5 consecutive failed-auth requests
+  all completed in <100ms with 401 each (the user's wrapper retry
+  loop would hammer it freely).
+* **Health endpoints**: `/ping` returns 200 in 82ms; no `/v1/ping`,
+  `/v1/health`, or `/v1/status`.
+* **Param shapes for reasoning_effort**: server accepts
+  `reasoning_effort`, `thinking_effort`, `reasoning`, and
+  `enable_thinking` (all return 401, but auth-fail path is
+  consistent — the body parsing reaches MiniMax in all shapes).
+  `thinking={"type":"enabled","budget_tokens":N}` takes ~500ms
+  (vs 80-90ms for the others), suggesting the gateway does
+  budget-validation work on this shape.
+* **No half-open sockets in idle state**: fresh connection per
+  request; we never saw a 503 or timeout during the probe.
+
+Next step (when user rotates their API key): run
+`MINIMAX_API_KEY=sk-cp-... python tests/manual/probe_minimax.py`
+to characterize the **long-thinking** path with real auth — that's
+where the user's high-thinking 60-180s calls get hung.
