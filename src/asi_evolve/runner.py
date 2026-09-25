@@ -864,6 +864,56 @@ class Runner:
                     file=sys.stderr, flush=True,
                 )
 
+        # 7b. Patch Pipeline.run_step to fall back when the upstream search
+        # returns nothing. Two failure modes hit in practice:
+        #   1. Empty query: the initial node has no analysis/motivation
+        #      yet (Analyzer hasn't run), so search("") returns 0.
+        #   2. Low-score filter: score_threshold=0.3 (wrapper default) is
+        #      too aggressive for short LLM outputs.
+        # Patch `cognition.search` to retry with a non-empty query and a
+        # permissive threshold when the first attempt returns nothing.
+        problem_text = ""
+        try:
+            problem_md = exp_dir / "input.md"
+            if problem_md.exists():
+                problem_text = problem_md.read_text(encoding="utf-8")[:500]
+        except Exception:
+            problem_text = ""
+
+        original_run_step = pipeline.run_step
+
+        def patched_run_step(*args, **kwargs):
+            original_search = pipeline.cognition.search
+
+            def search_with_fallback(query, top_k=None):
+                # First attempt: original upstream search (threshold applied)
+                items = original_search(query, top_k)
+                if items:
+                    return items
+                # Second attempt: same query, NO threshold (let top_k through)
+                try:
+                    items = pipeline.cognition.retrieve(query, top_k=top_k, score_threshold=None)
+                except Exception:
+                    items = []
+                if items:
+                    return items
+                # Third attempt: fall back to problem text or generic keywords
+                for fallback in (problem_text, "scheduler memory latency priority budget"):
+                    if not fallback or not fallback.strip():
+                        continue
+                    items = original_search(fallback, top_k=top_k)
+                    if items:
+                        return items
+                return []
+
+            pipeline.cognition.search = search_with_fallback
+            try:
+                return original_run_step(*args, **kwargs)
+            finally:
+                pipeline.cognition.search = original_search
+
+        pipeline.run_step = patched_run_step
+
         # 7a. Apply v0.1.4 resilience knobs to the pipeline's shared LLMClient.
         # All agents (researcher, manager, engineer, analyzer) share the same
         # `pipeline.llm` instance, so one config wiring covers every call.
