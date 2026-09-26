@@ -784,6 +784,13 @@ class Runner:
 
     def run(self) -> StopReason:
         """Execute the full loop. Returns a StopReason describing why it stopped."""
+        # Dashboard reads these via the Flask server's status endpoint.
+        # Initialize early so /api/run/<id>/status returns useful numbers
+        # even when the page loads between rounds.
+        self._start_time = time.time()
+        self._last_score = None
+        self._last_best_score = None
+
         # 1. Resolve provider config
         detected = detect_provider(self.opts.base_url)
         if detected != self.opts.provider and self.opts.provider == "minimax":
@@ -1071,6 +1078,11 @@ class Runner:
                 elif new_best > state.best_score:
                     state.best_score = new_best
                     state.rounds_since_improvement = 0
+
+                # Update dashboard-visible fields
+                self._last_best_score = state.best_score
+                if new_best is not None:
+                    self._last_score = new_best
                 else:
                     # v0.1.4: a step that didn't improve the best also
                     # counts as a plateau tick — including steps that
