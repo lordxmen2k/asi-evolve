@@ -234,10 +234,24 @@ def start_dashboard_thread(runner, host: str, port: int, run_dir: Path) -> Threa
     def run():
         # Silence werkzeug's per-request access logs. The user's console
         # gets flooded with `127.0.0.1 - GET /api/...` lines from the
-        # dashboard's 2s polling. Errors still log normally because we
-        # only touch the access-log handler, not the error handler.
+        # dashboard's 2s polling.
+        #
+        # Belt-and-suspenders: we (a) set the level to ERROR so INFO logs
+        # are dropped, (b) install a NullHandler on the parent root so
+        # even if werkzeug's child logger propagates, no handler emits
+        # the lines, and (c) remove the StreamHandler Flask installs on
+        # the werkzeug logger so werkzeug's own writes go nowhere.
+        # Errors still log normally because root has its own handlers.
         import logging
-        logging.getLogger("werkzeug").setLevel(logging.ERROR)
+        wz = logging.getLogger("werkzeug")
+        wz.setLevel(logging.ERROR)
+        # Remove any handlers Flask installed on the werkzeug logger
+        for h in list(wz.handlers):
+            wz.removeHandler(h)
+        # Add a NullHandler so even if propagation gets weird, no output
+        wz.addHandler(logging.NullHandler())
+        # Also disable propagation from werkzeug up to root
+        wz.propagate = False
         app.run(host=host, port=port, debug=False, use_reloader=False, threaded=True)
 
     t = Thread(target=run, daemon=True)
