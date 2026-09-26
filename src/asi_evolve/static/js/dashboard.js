@@ -80,7 +80,7 @@ async function updateHistory() {
         const score = row.score != null ? row.score.toFixed(4)
                        : (meta.score != null ? meta.score.toFixed(4) : '—');
         // Motivation comes from the database node, not the eval results.json
-        const motivation = (row.motivation || meta.motivation || '').slice(0, 120);
+        const motivation = (row.motivation || meta.motivation || '').slice(0, 320);
         return `<tr>
             <td>${row.round}</td>
             <td class="score">${score}</td>

@@ -489,6 +489,93 @@ class StopState:
     start_time: float = field(default_factory=time.time)
 
 
+def _patched_researcher_run(
+    self,
+    _original_run=None,
+    _max_code_length=10000,
+    *args,
+    **kwargs,
+):
+    """Module-level version of the truncation-safety wrapper.
+
+    The instance method (first arg `self`) plus _original_run + _max_code_length
+    are passed positionally for testability; production callers pass kwargs
+    `_original_run=` and `_max_code_length=` via the bound-method dispatcher.
+    """
+    result = _original_run(self, *args, **kwargs)
+    code = result.get("code") or ""
+    if len(code) > _max_code_length:
+        code = code[:_max_code_length]
+        result["code"] = code
+    try:
+        compile(code, "<researcher-output>", "exec")
+    except SyntaxError as exc:
+        logger = getattr(self, "logger", None)
+        if logger:
+            logger.warning(
+                f"[Researcher] Generated code fails to parse "
+                f"({type(exc).__name__}: {exc}). Marking round as truncated."
+            )
+        return {
+            "name": (result.get("name") or "") + " [TRUNCATED]",
+            "motivation": (
+                "asi-evolve v0.1.20: upstream Researcher truncated "
+                f"the generated code to {_max_code_length} chars, "
+                f"cutting it mid-function (last line was: {code.splitlines()[-1][:60]!r}). "
+                "The original generation exceeded the max_code_length budget. "
+                "Try --researcher-mode=full or a model with larger max_tokens."
+            ),
+            "code": code,
+            "_truncated": True,
+        }
+    if "def generate" not in code and "generate =" not in code:
+        logger = getattr(self, "logger", None)
+        if logger:
+            logger.warning(
+                "[Researcher] Generated code does not define `generate()`. "
+                "Marking round as truncated."
+            )
+        return {
+            "name": (result.get("name") or "") + " [NO_GENERATE]",
+            "motivation": (
+                "asi-evolve v0.1.20: Researcher's diff-mode output "
+                "did not include a `generate()` function. Likely the "
+                "SEARCH/REPLACE blocks targeted a different function "
+                "or the LLM produced an incomplete edit."
+            ),
+            "code": code,
+            "_truncated": True,
+        }
+    return result
+
+
+def _install_researcher_truncation_safety(researcher_instance, researcher_class):
+    """Replace Researcher.run on the class with a truncation-safe wrapper.
+
+    Production: called from Runner.run() after Pipeline construction.
+    Tests: called with a MagicMock + Researcher class.
+    """
+    original_run = researcher_class.run
+    max_code_length = getattr(researcher_instance, "max_code_length", 10000)
+
+    def bound_wrapper(self, *args, **kwargs):
+        return _patched_researcher_run(
+            self,
+            _original_run=original_run,
+            _max_code_length=max_code_length,
+            *args,
+            **kwargs,
+        )
+
+    researcher_class.run = bound_wrapper
+    logger = getattr(researcher_instance, "logger", None)
+    if logger:
+        logger.info(
+            "[asi-evolve] Researcher truncation-safety patch installed "
+            f"(max_code_length={max_code_length})."
+        )
+
+@dataclass
 @dataclass
 class StopReason:
     """What triggered the stop."""
@@ -1160,6 +1247,23 @@ class Runner:
                     )
 
             pipeline.llm.connection_failure_handler = _on_connection_failure
+
+        # 7d. v0.1.20: Truncation safety for the upstream Researcher.
+        # See _patched_researcher_run for details. Installed via the module-level
+        # helper so it's importable from tests.
+        try:
+            from asi_evolve._vendor.ASI_Evolve.pipeline.researcher.researcher import (
+                Researcher as _Researcher,
+            )
+            _install_researcher_truncation_safety(
+                pipeline.researcher, _Researcher,
+            )
+        except Exception as patch_exc:
+            print(
+                f"[asi-evolve] WARN: truncation-safety patch install failed: "
+                f"{type(patch_exc).__name__}: {patch_exc}",
+                file=sys.stderr, flush=True,
+            )
 
         # 7b. Stop-condition state
         stop_cfg = StopConfig(
