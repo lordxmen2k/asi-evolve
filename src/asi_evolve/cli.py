@@ -411,6 +411,35 @@ Examples:
         return 1
 
     print(f"\n[asi-evolve] stopped: {reason}", file=sys.stderr)
+
+    # With --serve, the user came for the dashboard. Once the run completes
+    # we keep the process alive so the user can keep inspecting results,
+    # click links, copy code from the history table, etc. The dashboard's
+    # status endpoint already shows `round: complete` once the run finishes,
+    # so the user knows it's done.
+    #
+    # Without --serve, we exit normally — headless runs should NOT block
+    # the terminal waiting for a keypress.
+    if args.serve and dashboard_thread is not None:
+        print(
+            f"[serve] run complete. Dashboard remains live at http://{args.host}:{args.port}",
+            file=sys.stderr,
+        )
+        print(
+            "[serve] Press Enter to quit, or Ctrl-C to terminate immediately.",
+            file=sys.stderr,
+        )
+        try:
+            # Block on stdin so the user controls shutdown. The dashboard
+            # thread is daemon=True so it dies with the process.
+            import sys as _sys
+            _sys.stdout.write("> ")
+            _sys.stdout.flush()
+            _sys.stdin.readline()
+        except (KeyboardInterrupt, EOFError):
+            print("\n[serve] dashboard shutting down", file=sys.stderr)
+        return 0
+
     return 0
 
 
