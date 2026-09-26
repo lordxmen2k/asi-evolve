@@ -171,6 +171,12 @@ def start_dashboard_thread(runner, host: str, port: int, run_dir: Path) -> Threa
     app = create_app(runner, run_dir)
 
     def run():
+        # Silence werkzeug's per-request access logs. The user's console
+        # gets flooded with `127.0.0.1 - GET /api/...` lines from the
+        # dashboard's 2s polling. Errors still log normally because we
+        # only touch the access-log handler, not the error handler.
+        import logging
+        logging.getLogger("werkzeug").setLevel(logging.ERROR)
         app.run(host=host, port=port, debug=False, use_reloader=False, threaded=True)
 
     t = Thread(target=run, daemon=True)
