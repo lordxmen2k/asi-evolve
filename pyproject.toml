@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "asi-evolve"
-version = "0.1.5"
+version = "0.1.6"
 description = "Pythonic wrapper around the ASI_Evolve (arXiv:2603.29640) autonomous evolutionary-search framework. Give it a problem and an evaluator; it runs until it finds a solution. CLI + --serve dashboard, cross-provider."
 readme = "README.md"
 license = "MIT"
