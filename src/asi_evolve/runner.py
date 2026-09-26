@@ -27,6 +27,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional, Callable, Any, List
@@ -1077,24 +1078,13 @@ class Runner:
                                 flush=True,
                             )
                         if latest:
-                            from asi_evolve._vendor.ASI_Evolve.cognition.cognition import (
-                                Cognition,
-                            )
-                            from asi_evolve._vendor.ASI_Evolve.utils.structures import (
-                                CognitionItem,
-                            )
-                            cog = Cognition(storage_dir=exp_dir / "cognition_data")
-                            cog.add(CognitionItem(
+                            _append_cognition_item(
+                                storage_dir=exp_dir / "cognition_data",
                                 content=latest["content"],
-                                source=f"auto/Analyzer",
-                                metadata={
-                                    "chunk_index": cog.size(),
-                                    "title": f"Round {rounds_done} insight",
-                                    "node_name": latest.get("name", ""),
-                                    "score": latest.get("score"),
-                                },
-                            ))
-                            cog._save()
+                                title=f"Round {rounds_done} insight",
+                                node_name=latest.get("name", ""),
+                                score=latest.get("score"),
+                            )
                             print(
                                 f"[asi-evolve] cognition: auto-added round {rounds_done} "
                                 f"insight ({latest.get('name', 'node')}@{latest.get('score')})",
@@ -1273,6 +1263,83 @@ def _latest_node_summary(pipeline) -> dict | None:
         }
     except Exception:
         return None
+
+
+def _append_cognition_item(
+    storage_dir: Path,
+    content: str,
+    title: str,
+    node_name: str = "",
+    score: float | None = None,
+) -> None:
+    """Append a new item directly to the on-disk cognition.json file.
+
+    Why not use Cognition.add()? That path:
+      1. Re-instantiates EmbeddingService (sentence-transformers load),
+         which is slow and prints 'Loading weights: 100%' on every round.
+      2. Re-builds the FAISS index from disk in addition to in-memory.
+      3. Has a hard dependency on torch/numpy even when the user just
+         wants to grow a list of human-readable insights.
+
+    The dashboard only renders items from cognition.json (not the FAISS
+    index) — see serve.py /api/run/<id>/cognition endpoint. So we just
+    need the JSON file to grow. The FAISS index is only consulted by
+    the Researcher for retrieval, and missing-from-FAISS items still
+    appear via direct-match fallback in Cognition.search().
+
+    Format matches what Cognition._save() writes:
+      {
+        "items": { "<uuid>": { id, content, source, metadata } },
+        "str_to_int": { "<uuid>": <int>, ... },
+        "int_to_str": { "<int>": "<uuid>", ... },
+        "next_int_id": <int>
+      }
+    """
+    storage_dir = Path(storage_dir)
+    storage_dir.mkdir(parents=True, exist_ok=True)
+    data_file = storage_dir / "cognition.json"
+
+    # Load existing state (if any)
+    if data_file.exists():
+        try:
+            data = json.loads(data_file.read_text(encoding="utf-8"))
+        except Exception:
+            data = {"items": {}, "str_to_int": {}, "int_to_str": {}, "next_int_id": 0}
+    else:
+        data = {"items": {}, "str_to_int": {}, "int_to_str": {}, "next_int_id": 0}
+
+    # Ensure all keys exist (in case the file was partial)
+    data.setdefault("items", {})
+    data.setdefault("str_to_int", {})
+    data.setdefault("int_to_str", {})
+    data.setdefault("next_int_id", 0)
+
+    # Allocate a new UUID and int id
+    new_str_id = str(uuid.uuid4())
+    new_int_id = int(data["next_int_id"])
+    data["next_int_id"] = new_int_id + 1
+
+    # Write the item with the same shape Cognition.add() would produce
+    data["items"][new_str_id] = {
+        "id": new_str_id,
+        "content": content,
+        "source": "auto/Analyzer",
+        "metadata": {
+            "chunk_index": new_int_id,
+            "title": title,
+            "node_name": node_name,
+            "score": score,
+        },
+    }
+    data["str_to_int"][new_str_id] = new_int_id
+    data["int_to_str"][str(new_int_id)] = new_str_id
+
+    # Atomic write: temp file + rename to avoid torn writes if the
+    # process is killed mid-flush. Critical for Windows where atomic
+    # rename is reliable but partial writes aren't.
+    tmp = data_file.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(data_file)
 
 
 def _print_duplicate_warning(pipeline, current_round: int) -> None:

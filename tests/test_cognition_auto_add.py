@@ -8,6 +8,7 @@ These are pure-Python unit tests — no LLM calls, no FAISS rebuilds.
 """
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -138,3 +139,62 @@ def test_stop_reason_has_reason_attribute():
     )
     # And str() format that the CLI prints
     assert str(sr) == "max_rounds: completed 4 of 4 rounds"
+
+
+def test_append_cognition_item_creates_file_when_missing(tmp_path):
+    """The function should create cognition.json on first call,
+    matching the format Cognition._save() writes."""
+    from asi_evolve.runner import _append_cognition_item
+    target = tmp_path / "cognition_data"
+    _append_cognition_item(
+        storage_dir=target,
+        content="Switch to built-in max() for clarity.",
+        title="Round 1 insight",
+        node_name="alpha_fix",
+        score=1.0,
+    )
+    assert (target / "cognition.json").exists()
+    data = json.loads((target / "cognition.json").read_text())
+    assert "items" in data
+    assert len(data["items"]) == 1
+    item = next(iter(data["items"].values()))
+    assert item["content"] == "Switch to built-in max() for clarity."
+    assert item["source"] == "auto/Analyzer"
+    assert item["metadata"]["title"] == "Round 1 insight"
+    assert item["metadata"]["node_name"] == "alpha_fix"
+    assert item["metadata"]["score"] == 1.0
+    assert data["next_int_id"] == 1
+
+
+def test_append_cognition_item_appends_to_existing_file(tmp_path):
+    """Multiple calls should append without overwriting prior items.
+    This is what makes the auto-add actually work in a live run."""
+    from asi_evolve.runner import _append_cognition_item
+    target = tmp_path / "cognition_data"
+    _append_cognition_item(target, "Round 1 insight text.", "Round 1", "n1", 0.5)
+    _append_cognition_item(target, "Round 2 insight text.", "Round 2", "n2", 1.0)
+    _append_cognition_item(target, "Round 3 insight text.", "Round 3", "n3", 0.8)
+    data = json.loads((target / "cognition.json").read_text())
+    assert len(data["items"]) == 3
+    assert data["next_int_id"] == 3
+    # Each item has unique uuid + int id
+    uuids = list(data["items"].keys())
+    assert len(set(uuids)) == 3
+    int_ids = [item["metadata"]["chunk_index"] for item in data["items"].values()]
+    assert sorted(int_ids) == [0, 1, 2]
+    # And bidirectional map is consistent
+    for uuid_str, int_id in data["str_to_int"].items():
+        assert data["int_to_str"][str(int_id)] == uuid_str
+
+
+def test_append_cognition_item_handles_corrupt_file(tmp_path):
+    """If cognition.json exists but is corrupt, we should overwrite
+    cleanly with a fresh state — not crash the run."""
+    from asi_evolve.runner import _append_cognition_item
+    target = tmp_path / "cognition_data"
+    target.mkdir(parents=True, exist_ok=True)
+    (target / "cognition.json").write_text("not valid json {{{")
+    _append_cognition_item(target, "Fresh item.", "Round 1", "n1", 1.0)
+    data = json.loads((target / "cognition.json").read_text())
+    assert len(data["items"]) == 1
+    assert data["next_int_id"] == 1
