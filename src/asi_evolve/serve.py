@@ -56,7 +56,7 @@ def create_app(runner, run_dir: Path) -> Flask:
             "provider": opts.provider,
             "model": opts.model,
             "round": round_state,
-            "stop_reason": stop_reason.kind if stop_reason else None,
+            "stop_reason": stop_reason.reason if stop_reason else None,
             "max_rounds": opts.max_rounds,
             "best_score": getattr(r, "_last_best_score", None),
             "last_score": getattr(r, "_last_score", None),

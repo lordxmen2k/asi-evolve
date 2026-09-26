@@ -121,3 +121,20 @@ def test_cli_accepts_cognition_auto_add_flag():
                                 "--problem", "p.md", "--initial", "i.py",
                                 "--evaluator", "e.py"])
     assert args2.cognition_auto_add is False
+
+
+def test_stop_reason_has_reason_attribute():
+    """Regression for v0.1.11 → v0.1.12 bug: serve.py accessed
+    `stop_reason.kind` but the real attribute is `stop_reason.reason`.
+    Without this test, the bug only shows up at runtime once a run
+    completes — too late."""
+    from asi_evolve.runner import StopReason
+    sr = StopReason(reason="max_rounds", detail="completed 4 of 4 rounds")
+    assert sr.reason == "max_rounds"
+    assert sr.detail == "completed 4 of 4 rounds"
+    assert hasattr(sr, "reason")
+    assert not hasattr(sr, "kind"), (
+        "StopReason used to have .kind? Update serve.py to match."
+    )
+    # And str() format that the CLI prints
+    assert str(sr) == "max_rounds: completed 4 of 4 rounds"

@@ -1062,7 +1062,20 @@ class Runner:
                 # human-readable insights.
                 if self.opts.cognition_auto_add:
                     try:
-                        latest = self._latest_node_summary(pipeline)
+                        latest = _latest_node_summary(pipeline)
+                        # v0.1.11 patch: log when helper returns None so the
+                        # user can tell apart "no analysis text" from "auto-add
+                        # silently broken". Print only on the empty path; the
+                        # successful path is logged by the add() call below.
+                        if not latest:
+                            nodes = pipeline.database.get_all() if hasattr(pipeline, "database") else []
+                            print(
+                                f"[asi-evolve] cognition: round {rounds_done} "
+                                f"skipped auto-add (no analysis/motivation on "
+                                f"latest of {len(nodes)} nodes)",
+                                file=sys.stderr,
+                                flush=True,
+                            )
                         if latest:
                             from asi_evolve._vendor.ASI_Evolve.cognition.cognition import (
                                 Cognition,
