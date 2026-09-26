@@ -783,8 +783,14 @@ class Runner:
             all_nodes = db_obj.get_all() if hasattr(db_obj, "get_all") else list(db_obj)
             if not all_nodes:
                 return
-            # Find the node with the highest id (just added)
-            latest = max(all_nodes, key=lambda n: getattr(n, "id", 0) or 0)
+            # v0.1.18: when persisting round 0, pick the LOWEST-id node (the
+            # initial node). For rounds > 0, pick the highest-id (the
+            # just-added one). This way each round entry corresponds to
+            # the correct node.
+            if rounds_done == 0:
+                latest = min(all_nodes, key=lambda n: getattr(n, "id", 0) or 0)
+            else:
+                latest = max(all_nodes, key=lambda n: getattr(n, "id", 0) or 0)
             score = (getattr(latest, "results", {}) or {}).get("score") if isinstance(getattr(latest, "results", None), dict) else None
             motivation = getattr(latest, "motivation", "") or ""
             name = getattr(latest, "name", "") or f"node_{rounds_done}"
@@ -1184,19 +1190,14 @@ class Runner:
         rounds_done = 0
 
         # v0.1.18: ensure round 0 (initial node) is persisted to run_stats.json.
-        # The vendored Pipeline creates the initial node internally BEFORE
-        # this loop starts, so we never see it as a "step after step before"
-        # event. Capture it once here, before the loop, so the History table
-        # starts at round 0 (not round 1).
-        try:
-            self._persist_round_stats(exp_dir, rounds_done=0)
-        except Exception as persist_exc:
-            print(
-                f"[asi-evolve] WARN: initial-node stats persistence failed: "
-                f"{type(persist_exc).__name__}: {persist_exc}",
-                file=sys.stderr,
-                flush=True,
-            )
+        # The vendored Pipeline creates the initial node inside its first
+        # pipeline.run() call, NOT in the constructor. So we can't persist
+        # round 0 here (db is still empty). Instead, persist it after the
+        # first pipeline.run() — by then the initial node is in the db, and
+        # the round-1 node is also there, so we use the lowest-id node as
+        # the round-0 entry.
+        # NOTE: the actual call is hoisted into the loop body (after
+        # pipeline.run completes on the first iteration).
 
         while rounds_done < self.opts.max_rounds:
             if self._stop_requested:
@@ -1235,6 +1236,23 @@ class Runner:
             step_after = getattr(pipeline, "step", step_before)
             if step_after > step_before:
                 rounds_done += 1
+
+                # v0.1.18: persist round 0 the first time we observe a new
+                # node. The initial node was created inside pipeline.run()
+                # (NOT in the Pipeline constructor), so it's only in the
+                # database now. We persist the lowest-id node as round 0
+                # explicitly — without this, the dashboard's History panel
+                # starts at round 1.
+                if rounds_done == 1:
+                    try:
+                        self._persist_round_stats(exp_dir, rounds_done=0)
+                    except Exception as persist_exc:
+                        print(
+                            f"[asi-evolve] WARN: round-0 stats persistence failed: "
+                            f"{type(persist_exc).__name__}: {persist_exc}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
 
                 # v0.1.17: persist per-round snapshot to disk so the dashboard
                 # can show the same view across restarts. Without this, the
