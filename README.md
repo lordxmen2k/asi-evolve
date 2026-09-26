@@ -324,12 +324,29 @@ asi-run \
 ```
 
 Open `http://localhost:5000` in a browser. You see:
-- Current best score and step number
-- Per-round timeline (which step improved the score)
-- Live cognition store contents
-- A Stop button that soft-stops the run
 
-The dashboard polls every 2 seconds. When you close the browser tab, the run continues.
+- **Status** — provider, model, round state (`running` → `stopping` → `complete`), best score, last score, elapsed time
+- **Best candidate** — code + motivation for the current leader (auto-pulled from the database)
+- **History** — per-round score and motivation table
+- **Cognition store** — all cognition items, with auto-added ones tagged 🤖
+- **Stop run** button — soft-stops the run at the next round boundary
+
+The dashboard polls every 2 seconds. The console stays quiet (no per-request GET spam).
+
+**Auto-growing cognition** — pair `--serve` with `--cognition-auto-add` to watch the cognition store grow in real time as the Analyzer summarizes each round:
+
+```bash
+asi-run \
+  --serve --port 5000 \
+  --cognition-auto-add \
+  --problem problem.md --initial initial_program.py --evaluator evaluator.py \
+  --eval-script eval.sh --cognition cognition.md \
+  --name my-run --output runs/my-run
+```
+
+After 4 rounds you'll see 3 user-seeded items + 4 auto-added items in the cognition panel, each with a 🤖 tag on the auto-added ones. The Researcher in subsequent rounds can retrieve these insights via FAISS for stronger context. Off by default for headless runs (avoids bloat).
+
+**Stays alive after completion** — when `--max-rounds` is reached, the dashboard doesn't shut down. You'll see `[serve] Press Enter to quit` in the console and can keep inspecting panels / copying code until you press Enter.
 
 ---
 
@@ -338,7 +355,8 @@ The dashboard polls every 2 seconds. When you close the browser tab, the run con
 | Surface | What it does |
 |---|---|
 | `asi-run` CLI | One command, no boilerplate, runs the loop. |
-| `--serve` flag | Spins up a Flask dashboard on `localhost:5000` for live monitoring. |
+| `--serve` flag | Spins up a Flask dashboard on `localhost:5000` for live monitoring. Stays alive after the run completes — press Enter to quit. |
+| `--cognition-auto-add` flag | After each round, the Analyzer's natural-language summary is seeded into the cognition store for future FAISS retrieval. Most useful with `--serve` so the dashboard's cognition panel grows in real time. Off by default. |
 | Library import | `from asi_evolve import Runner; Runner(opts).run()` for embedding. |
 | 7 working examples | Each is a complete, runnable file with a 6-section docstring header (inlined below). |
 | 12+ provider integrations | OpenAI, Anthropic, MiniMax, Google, OpenRouter, xAI, DeepSeek, Mistral, Together, Groq, Fireworks, plus any local OpenAI-compat server. |
@@ -433,14 +451,27 @@ Seven routes, all returning 200:
 | Endpoint | Purpose |
 |---|---|
 | `GET /` | Single-page HTML dashboard |
-| `GET /api/run/<id>/status` | Current state, best score, elapsed time |
-| `GET /api/run/<id>/best` | Top candidate's full code + motivation |
-| `GET /api/run/<id>/history` | Per-round timeline (round, score, code, motivation) |
-| `GET /api/run/<id>/cognition` | Domain-knowledge store contents |
-| `GET /api/run/<id>/stop` | Soft-stop the run (returns immediately) |
+| `GET /api/run/<id>/status` | Current state, best score, last score, elapsed time, stop reason (`max_rounds` / `plateau` / `threshold` / `user_request` / `connection_failures`) |
+| `GET /api/run/<id>/best` | Top candidate's full code + motivation + canonical name (pulled from `database_data/nodes.json` by node id) |
+| `GET /api/run/<id>/history` | Per-round timeline (round, score, code, motivation — all sourced from `nodes.json` so even crashed-eval rounds appear) |
+| `GET /api/run/<id>/cognition` | All cognition items, tagged by source (`cognition` = user-seeded, `auto/Analyzer` = 🤖 auto-added) |
+| `GET /api/run/<id>/stop` | Soft-stop the run (returns immediately; runner honors at next round boundary) |
 | `GET /api/runs` | List all runs in `runs/` |
 
-The JS polls `/api/run/<id>/status` every 2 seconds and updates the status card, best-code panel, history table, and cognition preview. The Stop button hits `/api/run/<id>/stop` which sets a flag the runner checks at the next round boundary.
+The JS polls every 2 seconds. Console stays quiet (no per-request `GET` spam — `werkzeug` is silenced at three levels: `setLevel(ERROR)` + removed handlers + `propagate=False`).
+
+**Round state semantics:**
+- `running` — loop is alive
+- `stopping` — user clicked Stop, runner will honor at next boundary
+- `complete` — run finished naturally (max_rounds / plateau / threshold / connection_failures)
+
+**Cognition panel:**
+- Shows every item, one `<details>` per chunk with title and 🤖 tag on auto-added
+- Header reads e.g. `"7 cognition items loaded (3 from your --cognition file, 4 auto-added by Analyzer)"` so you know at a glance what came from where
+
+**Post-run:**
+- With `--serve`, the dashboard stays alive after `max_rounds` completes — you can keep inspecting panels, copying code, etc. Press Enter (or Ctrl-C) to exit
+- Without `--serve`, the CLI exits as soon as the run finishes
 
 ### D. How the loop actually runs
 
@@ -1416,6 +1447,21 @@ Deactivate with `deactivate` when you're done.
 * `NOTICE` — Citation requirements + third-party dependency credits.
 
 Both licenses ship in the wheel. Default install respects both.
+
+# Changelog (v0.1.10 → v0.1.15)
+
+A summary of the dashboard / cognition fixes that landed after v0.1.9. Run `--version` to confirm your wheel:
+
+| Version | What changed |
+|---|---|
+| **v0.1.15** | Best Candidate panel now shows motivation (was reading `step_dir.name` against node name; fixed by parsing node id from `step_N` and looking up `nodes.json[id]`). |
+| **v0.1.14** | `--cognition-auto-add` rewritten: writes directly to `cognition.json` instead of re-instantiating `Cognition()` (which was triggering FAISS rebuild + 3x "Loading weights" per round). 4 regression tests added. |
+| **v0.1.13** | Fixed `AttributeError: 'Runner' object has no attribute '_latest_node_summary'` (helper was module-level, called as `self.X`). Fixed `AttributeError: 'StopReason' object has no attribute 'kind'` (real attribute is `.reason`). |
+| **v0.1.12** | (Skipped due to install/sandbox interaction; superseded by v0.1.13.) |
+| **v0.1.11** | First shipped `--cognition-auto-add` + dashboard hint explaining the auto-store source. Initial implementation had two bugs (helper scope + `.kind` typo); fixed in v0.1.13. |
+| **v0.1.10** | Dashboard stays alive after `max_rounds` completes (was exiting the process and killing the Flask thread). Console now shows `Press Enter to quit` so the user controls shutdown. |
+
+If you see `asi-run --version` reporting an older number, you have a stale wheel — `pip install --force-reinstall --no-deps` the fresh one.
 
 # Acknowledgements
 

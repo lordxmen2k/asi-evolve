@@ -107,7 +107,7 @@ async function updateCognition() {
 
 document.getElementById('stop-btn').addEventListener('click', async () => {
     if (!confirm('Stop this run? The current round will complete first.')) return;
-    await fetch(`/api/run/${RUN_ID}/stop`);
+    await fetch(`/api/run/${RUN_ID}/stop`, { method: 'GET' });
 });
 
 // Initial fetch + polling loop
