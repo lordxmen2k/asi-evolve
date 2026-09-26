@@ -38,18 +38,59 @@ def create_app(runner, run_dir: Path) -> Flask:
     def index():
         return render_template("index.html", run_id=app.config["run_id"])
 
+    def _load_persisted_stats():
+        """Load run_stats.json if present (v0.1.17).
+
+        When present, this is the canonical snapshot of the run — used by
+        /status, /best, /history endpoints to give a stable view across
+        dashboard restarts. Falls back to None when the run is still in flight
+        or the file doesn't exist yet.
+        """
+        stats_path = (
+            Path(app.config["run_dir"])
+            / "experiments" / app.config["run_id"] / "run_stats.json"
+        )
+        if not stats_path.exists():
+            return None
+        try:
+            return json.loads(stats_path.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+
     @app.route("/api/run/<run_id>/status")
     def status(run_id):
         r = app.config["runner"]
         opts = r.opts
+        # v0.1.17: prefer persisted stats if available so the dashboard
+        # shows stable numbers across restarts. Fall back to live runner
+        # state for in-flight runs.
+        persisted = _load_persisted_stats()
         stop_reason = getattr(r, "_stop_reason", None)
-        # Three states: 'running', 'stopping' (user-requested), 'complete' (natural finish)
         if stop_reason is not None:
             round_state = "complete"
         elif r._stop_requested:
             round_state = "stopping"
+        elif persisted and persisted.get("complete"):
+            # Run finished while dashboard was down — show completed state
+            round_state = "complete"
+            stop_reason = type("SR", (), {"reason": persisted.get("stop_reason", "complete")})()
         else:
             round_state = "running"
+
+        # Best/last score: prefer persisted (stable across restarts)
+        best_score = getattr(r, "_last_best_score", None)
+        last_score = getattr(r, "_last_score", None)
+        if persisted:
+            best_block = persisted.get("best") or {}
+            if best_block.get("score") is not None and best_score is None:
+                best_score = best_block["score"]
+            rounds = persisted.get("rounds", [])
+            if rounds:
+                # Last round's score is the most recent round's score
+                last_round = rounds[-1]
+                if last_round.get("score") is not None:
+                    last_score = last_round["score"]
+
         return jsonify({
             "run_id": run_id,
             "name": opts.name,
@@ -58,8 +99,8 @@ def create_app(runner, run_dir: Path) -> Flask:
             "round": round_state,
             "stop_reason": stop_reason.reason if stop_reason else None,
             "max_rounds": opts.max_rounds,
-            "best_score": getattr(r, "_last_best_score", None),
-            "last_score": getattr(r, "_last_score", None),
+            "best_score": best_score,
+            "last_score": last_score,
             "elapsed_seconds": time.time() - getattr(r, "_start_time", time.time()),
             "stop_requested": r._stop_requested,
         })
@@ -130,7 +171,22 @@ def create_app(runner, run_dir: Path) -> Flask:
                             except Exception:
                                 pass
 
-        # 4. Build the candidate payload
+        # 4. v0.1.17: prefer persisted best from run_stats.json if available
+        # — gives stable display across dashboard restarts. Live DB is only
+        # consulted when persisted stats are missing.
+        persisted = _load_persisted_stats()
+        persisted_best = (persisted or {}).get("best") or {}
+        if persisted_best.get("score") is not None and (
+            best_node is None or (best_node.get("score") or 0) < (persisted_best.get("score") or 0)
+        ):
+            return jsonify({"candidates": [{
+                "name": persisted_best.get("name", best_node["name"] if best_node else ""),
+                "code": persisted_best.get("code") or code_text,
+                "score": persisted_best.get("score"),
+                "motivation": (persisted_best.get("motivation") or "")[:400],
+            }]})
+
+        # 5. Build the candidate payload
         if best_node is not None:
             cand = {
                 "name": best_node["name"],
@@ -157,11 +213,27 @@ def create_app(runner, run_dir: Path) -> Flask:
 
     @app.route("/api/run/<run_id>/history")
     def history(run_id):
-        # Upstream writes step dirs at steps/step_0_initial/, steps/step_1/, etc.
-        # Each contains code, results.json (only on successful eval), eval.log.
-        # We pull score + name from results.json AND fall back to the
-        # database's nodes.json so even failed evals (which skip writing
-        # results.json) still show up in the UI with their score=0.0 entry.
+        # v0.1.17: prefer persisted stats from run_stats.json if present.
+        # This gives stable per-round data across dashboard restarts. Falls
+        # back to scanning step_N/results.json + nodes.json when no
+        # persisted stats exist (e.g. older runs, fresh runs in flight).
+        persisted = _load_persisted_stats()
+        if persisted and persisted.get("rounds"):
+            rounds_data = persisted["rounds"]
+            history = []
+            for r in rounds_data:
+                history.append({
+                    "round": r.get("round"),
+                    "score": r.get("score"),
+                    "name": r.get("node_name", ""),
+                    "motivation": r.get("motivation", ""),
+                    "metadata": r.get("step_metadata", {}),
+                    "is_best": r.get("is_best", False),
+                    "node_id": r.get("node_id"),
+                })
+            return jsonify({"history": history})
+
+        # Original path: scan step dirs + nodes.json
         steps_dir = Path(app.config["run_dir"]) / "experiments" / run_id / "steps"
         history = []
 

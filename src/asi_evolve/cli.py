@@ -226,6 +226,16 @@ Watch the dashboard at http://127.0.0.1:5000 once the run starts.
         help="Boot the Flask dashboard in parallel with the run.",
     )
     parser.add_argument(
+        "--serve-only",
+        action="store_true",
+        help=(
+            "Boot the dashboard pointed at an existing run directory "
+            "(via --output/<name>/experiments/<name>/) WITHOUT running "
+            "the loop. Use this to reconnect to a previously-completed "
+            "run whose stats have been persisted to run_stats.json."
+        ),
+    )
+    parser.add_argument(
         "--port",
         type=int, default=5000,
         help="Port for --serve. Default 5000.",
@@ -389,6 +399,36 @@ def main() -> int:
     )
 
     runner = Runner(options)
+
+    # If --serve-only, skip the run loop entirely. Just boot the dashboard
+    # pointed at the existing run directory so the user can view persisted
+    # stats from a previous run.
+    if args.serve_only:
+        try:
+            from asi_evolve.serve import start_dashboard_thread
+            dashboard_thread = start_dashboard_thread(
+                runner=runner,
+                host=args.host,
+                port=args.port,
+                run_dir=options.output_dir or Path("runs"),
+            )
+            print(f"[serve-only] dashboard at http://{args.host}:{args.port}", file=sys.stderr)
+            print(
+                f"[serve-only] pointing at {options.output_dir}",
+                file=sys.stderr,
+            )
+        except ImportError as e:
+            print(f"asi-evolve: --serve-only requires flask (pip install asi-evolve[serve])", file=sys.stderr)
+            return 1
+        # Block on stdin like --serve does at the end
+        try:
+            import sys as _sys
+            _sys.stdout.write("Press Enter to quit, or Ctrl-C to terminate immediately.\n")
+            _sys.stdout.flush()
+            _sys.stdin.readline()
+        except (KeyboardInterrupt, EOFError):
+            print("\n[serve-only] dashboard shutting down", file=sys.stderr)
+        return 0
 
     # If --serve, boot the Flask dashboard in a background thread
     dashboard_thread = None

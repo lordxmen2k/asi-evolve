@@ -714,6 +714,167 @@ class Runner:
         cog._save()
         return len(chunks)
 
+    def _persist_round_stats(self, exp_dir: Path, rounds_done: int) -> None:
+        """Snapshot the current run state to run_stats.json after each round.
+
+        Schema (one entry per round, accumulated over time):
+            {
+              "run_id": str,
+              "name": str,
+              "provider": str,
+              "model": str,
+              "started_at": iso_timestamp,
+              "last_updated": iso_timestamp,
+              "rounds": [
+                {
+                  "round": int,
+                  "score": float | None,
+                  "node_name": str,
+                  "motivation": str,
+                  "timestamp": iso,
+                  "is_best": bool,
+                },
+                ...
+              ],
+              "best": {
+                "node_id": int,
+                "score": float | None,
+                "name": str,
+                "motivation": str,
+              },
+              "stop_reason": str | None,
+              "complete": bool,
+            }
+
+        The dashboard's /status, /best, /history endpoints read from this file
+        when present (rather than re-scanning step_N/results.json), making
+        the dashboard view stable across restarts.
+        """
+        import time as _time
+        stats_file = exp_dir / "run_stats.json"
+
+        # Load existing stats (if any) so we accumulate
+        if stats_file.exists():
+            try:
+                stats = json.loads(stats_file.read_text(encoding="utf-8"))
+            except Exception:
+                stats = {}
+        else:
+            stats = {}
+
+        # Top-level fields
+        stats.setdefault("run_id", self.opts.name)
+        stats["name"] = self.opts.name
+        stats["provider"] = self.opts.provider
+        stats["model"] = self.opts.model
+        stats.setdefault("started_at", _time.strftime("%Y-%m-%dT%H:%M:%S"))
+        stats["last_updated"] = _time.strftime("%Y-%m-%dT%H:%M:%S")
+        stats.setdefault("complete", False)
+        stats.setdefault("stop_reason", None)
+
+        # Build the round entry from the latest node + matching step
+        try:
+            pipeline = getattr(self, "_pipeline", None)
+            if pipeline is None:
+                return
+            db_obj = getattr(pipeline, "database", None)
+            if db_obj is None:
+                return
+            all_nodes = db_obj.get_all() if hasattr(db_obj, "get_all") else list(db_obj)
+            if not all_nodes:
+                return
+            # Find the node with the highest id (just added)
+            latest = max(all_nodes, key=lambda n: getattr(n, "id", 0) or 0)
+            score = (getattr(latest, "results", {}) or {}).get("score") if isinstance(getattr(latest, "results", None), dict) else None
+            motivation = getattr(latest, "motivation", "") or ""
+            name = getattr(latest, "name", "") or f"node_{rounds_done}"
+            timestamp = getattr(latest, "created_at", None) or _time.strftime("%Y-%m-%dT%H:%M:%S")
+            latest_id = getattr(latest, "id", rounds_done)
+
+            # Read the step dir code for this round (matches node_id)
+            step_dir = exp_dir / "steps" / f"step_{latest_id}"
+            code_path = step_dir / "code"
+            code = ""
+            if code_path.exists():
+                try:
+                    code = code_path.read_text(encoding="utf-8")
+                except Exception:
+                    pass
+            results_path = step_dir / "results.json"
+            step_meta = {}
+            if results_path.exists():
+                try:
+                    step_meta = json.loads(results_path.read_text(encoding="utf-8"))
+                except Exception:
+                    pass
+        except Exception:
+            return
+
+        # Append or replace this round's entry
+        rounds = stats.get("rounds", [])
+        # Remove any prior entry for the same round number (so re-persists
+        # don't accumulate duplicates after a re-run)
+        rounds = [r for r in rounds if r.get("round") != rounds_done]
+        rounds.append({
+            "round": rounds_done,
+            "score": score,
+            "node_id": latest_id,
+            "node_name": name,
+            "motivation": (motivation or "")[:400],
+            "code": code,
+            "timestamp": timestamp,
+            "step_metadata": step_meta,
+        })
+        # Sort by round number ascending
+        rounds.sort(key=lambda r: r.get("round", 0))
+        stats["rounds"] = rounds
+
+        # Best snapshot: highest-scoring non-null entry
+        scored = [r for r in rounds if r.get("score") is not None]
+        if scored:
+            best_round = max(scored, key=lambda r: r["score"])
+            stats["best"] = {
+                "node_id": best_round.get("node_id"),
+                "score": best_round.get("score"),
+                "name": best_round.get("node_name", ""),
+                "motivation": best_round.get("motivation", ""),
+                "round": best_round.get("round"),
+                "code": best_round.get("code", ""),
+            }
+            # Mark each round with is_best
+            best_id = best_round.get("node_id")
+            for r in rounds:
+                r["is_best"] = r.get("node_id") == best_id
+
+        # Atomic write
+        stats_file.parent.mkdir(parents=True, exist_ok=True)
+        tmp = stats_file.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(stats, indent=2, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(stats_file)
+
+    def _mark_run_complete(self, exp_dir: Path, stop_kind: str) -> None:
+        """Mark run_stats.json as complete + record the stop reason.
+
+        Called once when the run finishes (any reason). Doesn't touch rounds —
+        those were already persisted per-round. Just flips complete=True and
+        records the stop kind so the dashboard's status panel can show
+        "complete (max_rounds)" after restart.
+        """
+        import time as _time
+        stats_file = exp_dir / "run_stats.json"
+        if not stats_file.exists():
+            return
+        try:
+            stats = json.loads(stats_file.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        stats["complete"] = True
+        stats["stop_reason"] = stop_kind
+        stats["last_updated"] = _time.strftime("%Y-%m-%dT%H:%M:%S")
+        tmp = stats_file.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(stats, indent=2, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(stats_file)
+
     def request_stop(self) -> None:
         """Set the soft-stop flag. The current round will finish, then the loop exits."""
         self._stop_requested = True
@@ -967,6 +1128,7 @@ class Runner:
             # httpx call is blocked at the C level (Windows + Git Bash).
             pipeline.llm._stop_requested = False
             self._llm_client = pipeline.llm  # keep a ref so request_stop() can flip it
+            self._pipeline = pipeline  # v0.1.17: stats persistence needs the pipeline ref
 
             def _on_connection_failure(count: int, error: BaseException):
                 if count >= max_failures:
@@ -1050,6 +1212,23 @@ class Runner:
             step_after = getattr(pipeline, "step", step_before)
             if step_after > step_before:
                 rounds_done += 1
+
+                # v0.1.17: persist per-round snapshot to disk so the dashboard
+                # can show the same view across restarts. Without this, the
+                # user's per-round history disappears the moment they Ctrl-C
+                # out of the dashboard. run_stats.json accumulates round
+                # snapshots and is appended-to (not overwritten) so partial
+                # state from interrupted runs is preserved.
+                try:
+                    self._persist_round_stats(exp_dir, rounds_done)
+                except Exception as persist_exc:
+                    # Persistence is best-effort; never break the run loop
+                    print(
+                        f"[asi-evolve] WARN: stats persistence failed: "
+                        f"{type(persist_exc).__name__}: {persist_exc}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
 
                 # Auto-add: when enabled, take the analyzer's insight on the
                 # new node and seed it into the cognition store for future
@@ -1185,10 +1364,21 @@ class Runner:
                 if self.opts.on_stop:
                     self.opts.on_stop(stop_reason)
                 self._stop_reason = stop_reason
+                # v0.1.17: persist final-state snapshot so the dashboard
+                # can show the dashboard with stable state after the run
+                # completes (and the user restarts the dashboard later).
+                try:
+                    self._mark_run_complete(exp_dir, stop_reason.reason)
+                except Exception:
+                    pass
                 return stop_reason
 
         final = StopReason("max_rounds", f"completed {rounds_done} rounds")
         self._stop_reason = final
+        try:
+            self._mark_run_complete(exp_dir, final.reason)
+        except Exception:
+            pass
         return final
         # No finally needed — signal handler is owned by run_with_interrupt()
 
