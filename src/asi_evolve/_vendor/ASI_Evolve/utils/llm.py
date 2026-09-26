@@ -429,7 +429,14 @@ class LLMClient:
 
         if not result:
             self.logger.error("Failed to extract tags from response")
-            self.logger.error(f"Response content (full, {len(content)} chars):\n{content[:1000]}...")
+            # Sanitize content for cp1252 console output on Windows.
+            # Replace non-encodable chars with '?' so the logger doesn't
+            # crash with UnicodeEncodeError mid-run. The full content
+            # is still in evolve.log via the file handler (UTF-8 mode).
+            safe_content = content[:1000].encode(
+                "ascii", "replace"
+            ).decode("ascii", "replace")
+            self.logger.error(f"Response content (full, {len(content)} chars):\n{safe_content}...")
             raise ValueError("No valid tags found in LLM response")
 
         self.logger.debug(f"Extracted {len(result)} tags: {list(result.keys())}")
