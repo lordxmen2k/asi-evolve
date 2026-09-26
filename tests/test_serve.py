@@ -166,3 +166,56 @@ class TestDashboardWithRealisticData:
         assert len(body["history"]) == 1
         assert body["history"][0]["round"] == 0
         assert body["history"][0]["name"] == "step_0_initial"
+
+
+def test_best_endpoint_reads_motivation_from_nodes_by_id(tmp_path):
+    """Regression for v0.1.14 bug: Best Candidate panel showed (no motivation)
+    because /api/run/<id>/best looked up the DB by step_dir.name (e.g. 'step_1')
+    but node names in DB are like 'handle_empty_and_use_builtin_max'. The
+    lookup never matched, so the fallback never fired, and motivation stayed
+    empty even though nodes.json had it.
+
+    Fix: parse the integer node id out of the step dir name and lookup by id.
+    """
+    import json
+    from pathlib import Path
+    from asi_evolve.serve import create_app
+    from asi_evolve.runner import RunOptions
+    import time
+
+    run_dir = tmp_path
+    exp_dir = run_dir / "experiments" / "serve_test"
+    best_dir = exp_dir / "steps" / "best" / "step_1"
+    best_dir.mkdir(parents=True, exist_ok=True)
+    (best_dir / "code").write_text("def find_max(nums):\n    if not nums:\n        return None\n    return max(nums)\n")
+    (best_dir / "results.json").write_text(json.dumps({"score": 1.0}))  # no motivation here
+    db_dir = exp_dir / "database_data"
+    db_dir.mkdir(parents=True, exist_ok=True)
+    (db_dir / "nodes.json").write_text(json.dumps({
+        "nodes": {
+            "1": {
+                "name": "handle_empty_and_use_builtin_max",
+                "motivation": "Switch to built-in max() with empty-list guard.",
+                "results": {"score": 1.0},
+            },
+        }
+    }))
+
+    runner = type("StubRunner", (), {
+        "opts": RunOptions(name="serve_test", problem=Path("."), initial_program=Path("."), evaluator=Path(".")),
+        "_stop_requested": False,
+        "_stop_reason": None,
+        "_last_score": 1.0, "_last_best_score": 1.0,
+        "_start_time": time.time(),
+        "request_stop": lambda self: None,
+    })()
+    app = create_app(runner, run_dir)
+    client = app.test_client()
+    resp = client.get("/api/run/serve_test/best")
+    assert resp.status_code == 200
+    body = resp.get_json()
+    assert len(body["candidates"]) == 1
+    cand = body["candidates"][0]
+    assert cand["score"] == 1.0
+    assert "built-in max()" in cand["motivation"], f"Expected motivation text, got {cand['motivation']!r}"
+    assert cand["name"] == "handle_empty_and_use_builtin_max"

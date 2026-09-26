@@ -71,20 +71,45 @@ def create_app(runner, run_dir: Path) -> Flask:
         #   steps/best/<step_dir>/results.json — eval result
         # We read both; if results.json is missing (eval crashed), we
         # fall back to nodes.json for the score + motivation.
+        #
+        # v0.1.15 patch: results.json carries score ONLY, not motivation.
+        # Motivation lives in database_data/nodes.json keyed by node id.
+        # The step dir name is "step_N" where N matches node id (the
+        # n-th node added). So parse "step_1" → id=1 and pull motivation
+        # from db[1]. This works regardless of results.json presence.
         best_dir = Path(app.config["run_dir"]) / "experiments" / run_id / "steps" / "best"
         candidates = []
-        # Build fallback map from database
-        score_fallback: dict[str, dict] = {}
+        # Build a per-node-id lookup of {score, motivation, name} from
+        # the canonical DB. Source of truth for non-eval fields.
+        db_lookup: dict[int, dict] = {}
         db_path = Path(app.config["run_dir"]) / "experiments" / run_id / "database_data" / "nodes.json"
         if db_path.exists():
             try:
                 db = json.loads(db_path.read_text())
-                for n in db.get("nodes", {}).values():
-                    name = n.get("name", "")
-                    if name:
-                        score_fallback[name] = n
+                for nid_str, n in db.get("nodes", {}).items():
+                    try:
+                        nid = int(nid_str)
+                    except (ValueError, TypeError):
+                        continue
+                    db_lookup[nid] = {
+                        "score": (n.get("results") or {}).get("score"),
+                        "motivation": n.get("motivation") or "",
+                        "name": n.get("name") or "",
+                    }
             except Exception:
                 pass
+
+        # Helper: parse "step_0_initial" or "step_1" → integer node id
+        def _step_to_id(name: str) -> int | None:
+            if not name.startswith("step_"):
+                return None
+            digits = ""
+            for ch in name[len("step_"):]:
+                if ch.isdigit():
+                    digits += ch
+                else:
+                    break
+            return int(digits) if digits else None
 
         if best_dir.exists():
             for step_dir in sorted(best_dir.iterdir(), reverse=True):
@@ -93,25 +118,37 @@ def create_app(runner, run_dir: Path) -> Flask:
                     continue
                 try:
                     code = code_path.read_text()
-                    meta = {}
+                    score: float | None = None
+                    motivation = ""
+                    display_name = step_dir.name
+
+                    # Priority 1: results.json (has the eval's reported score)
                     results_path = step_dir / "results.json"
                     if results_path.exists():
                         try:
-                            meta = json.loads(results_path.read_text())
+                            res = json.loads(results_path.read_text())
+                            if "score" in res:
+                                score = res["score"]
                         except Exception:
                             pass
-                    # Fallback to db
-                    if not meta and step_dir.name in score_fallback:
-                        n = score_fallback[step_dir.name]
-                        meta = {
-                            "score": (n.get("results") or {}).get("score", 0.0),
-                            "motivation": n.get("motivation", ""),
-                        }
+
+                    # Priority 2: db lookup by node id (has motivation +
+                    # canonical score, works even when results.json is
+                    # missing because the eval crashed)
+                    node_id = _step_to_id(step_dir.name)
+                    if node_id is not None and node_id in db_lookup:
+                        fb = db_lookup[node_id]
+                        if score is None:
+                            score = fb["score"]
+                        motivation = fb["motivation"] or motivation
+                        if fb["name"]:
+                            display_name = fb["name"]
+
                     candidates.append({
-                        "name": step_dir.name,
+                        "name": display_name,
                         "code": code,
-                        "score": meta.get("score"),
-                        "motivation": (meta.get("motivation") or "")[:400],
+                        "score": score,
+                        "motivation": (motivation or "")[:400],
                     })
                     break  # just the latest-best for now
                 except Exception:
