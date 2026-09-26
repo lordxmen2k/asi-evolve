@@ -790,6 +790,7 @@ class Runner:
         self._start_time = time.time()
         self._last_score = None
         self._last_best_score = None
+        self._stop_reason = None
 
         # 1. Resolve provider config
         detected = detect_provider(self.opts.base_url)
@@ -1007,7 +1008,9 @@ class Runner:
         rounds_done = 0
         while rounds_done < self.opts.max_rounds:
             if self._stop_requested:
-                return StopReason("user_request", "user requested stop (SIGINT)")
+                sr = StopReason("user_request", "user requested stop (SIGINT)")
+                self._stop_reason = sr
+                return sr
 
             # Track whether this round actually produced a successful step.
             # The Pipeline doesn't raise on step failures (it logs "Step
@@ -1023,10 +1026,12 @@ class Runner:
                 # Connection-failure circuit breaker tripped — exit
                 # immediately with a clean StopReason instead of waiting
                 # for the loop boundary.
-                return StopReason(
+                sr = StopReason(
                     "connection_failures",
                     str(cb_exc),
                 )
+                self._stop_reason = sr
+                return sr
             except Exception as step_exc:
                 print(
                     f"[asi-evolve] step {step_before + 1} raised: "
@@ -1045,10 +1050,12 @@ class Runner:
                 pipeline_llm is not None
                 and pipeline_llm.consecutive_connection_failures >= max_failures
             ):
-                return StopReason(
+                sr = StopReason(
                     "connection_failures",
                     f"{max_failures} consecutive API connection failures",
                 )
+                self._stop_reason = sr
+                return sr
 
             # Update stop state
             best = pipeline.get_best_node()
@@ -1119,9 +1126,12 @@ class Runner:
             if stop_reason is not None:
                 if self.opts.on_stop:
                     self.opts.on_stop(stop_reason)
+                self._stop_reason = stop_reason
                 return stop_reason
 
-        return StopReason("max_rounds", f"completed {rounds_done} rounds")
+        final = StopReason("max_rounds", f"completed {rounds_done} rounds")
+        self._stop_reason = final
+        return final
         # No finally needed — signal handler is owned by run_with_interrupt()
 
 

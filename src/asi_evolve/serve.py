@@ -42,12 +42,21 @@ def create_app(runner, run_dir: Path) -> Flask:
     def status(run_id):
         r = app.config["runner"]
         opts = r.opts
+        stop_reason = getattr(r, "_stop_reason", None)
+        # Three states: 'running', 'stopping' (user-requested), 'complete' (natural finish)
+        if stop_reason is not None:
+            round_state = "complete"
+        elif r._stop_requested:
+            round_state = "stopping"
+        else:
+            round_state = "running"
         return jsonify({
             "run_id": run_id,
             "name": opts.name,
             "provider": opts.provider,
             "model": opts.model,
-            "round": "running" if r._stop_requested is False else "stopping",
+            "round": round_state,
+            "stop_reason": stop_reason.kind if stop_reason else None,
             "max_rounds": opts.max_rounds,
             "best_score": getattr(r, "_last_best_score", None),
             "last_score": getattr(r, "_last_score", None),
@@ -119,8 +128,10 @@ def create_app(runner, run_dir: Path) -> Flask:
         steps_dir = Path(app.config["run_dir"]) / "experiments" / run_id / "steps"
         history = []
 
-        # Build a fallback score lookup from the database
-        score_fallback: dict[int, float] = {}
+        # Build a fallback score + motivation lookup from the database.
+        # nodes.json is the canonical store for node properties (motivation,
+        # results) and is always written regardless of eval status.
+        score_fallback: dict[int, dict] = {}
         db_path = Path(app.config["run_dir"]) / "experiments" / run_id / "database_data" / "nodes.json"
         if db_path.exists():
             try:
@@ -130,9 +141,11 @@ def create_app(runner, run_dir: Path) -> Flask:
                         nid = int(nid_str)
                     except (ValueError, TypeError):
                         continue
-                    results = n.get("results") or {}
-                    if "score" in results:
-                        score_fallback[nid] = results["score"]
+                    score_fallback[nid] = {
+                        "score": (n.get("results") or {}).get("score"),
+                        "motivation": n.get("motivation") or "",
+                        "name": n.get("name") or "",
+                    }
             except Exception:
                 pass
 
@@ -174,10 +187,18 @@ def create_app(runner, run_dir: Path) -> Flask:
                 except Exception:
                     pass
 
-            # Fallback: pull score from nodes.json when results.json
-            # wasn't written (eval crashed or returned success=False).
-            if not score_found and step_num is not None and step_num in score_fallback:
-                row["score"] = score_fallback[step_num]
+            # Fallback: pull score + motivation from nodes.json when
+            # results.json wasn't written (eval crashed or returned
+            # success=False). Also enriches motivation when results.json
+            # is present but lacks a motivation field.
+            if step_num is not None and step_num in score_fallback:
+                fb = score_fallback[step_num]
+                if not score_found and fb.get("score") is not None:
+                    row["score"] = fb["score"]
+                # Always pull motivation from the canonical db entry
+                # (results.json sometimes stores motivation under a
+                # different key or omits it entirely).
+                row["motivation"] = fb.get("motivation") or row.get("motivation", "")
 
             # Skip the steps/best mirror — only show real rounds
             if name.startswith("step_") and step_num is not None:

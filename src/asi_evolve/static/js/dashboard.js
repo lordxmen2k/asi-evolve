@@ -70,12 +70,14 @@ async function updateHistory() {
     const tbody = document.querySelector('#history-table tbody');
     tbody.innerHTML = h.history.map(row => {
         const meta = row.metadata || {};
-        const score = meta.score != null ? meta.score.toFixed(4) : '—';
-        const motivation = (meta.motivation || '').slice(0, 120);
+        const score = row.score != null ? row.score.toFixed(4)
+                       : (meta.score != null ? meta.score.toFixed(4) : '—');
+        // Motivation comes from the database node, not the eval results.json
+        const motivation = (row.motivation || meta.motivation || '').slice(0, 120);
         return `<tr>
             <td>${row.round}</td>
             <td class="score">${score}</td>
-            <td>${escapeHtml(motivation)}</td>
+            <td>${escapeHtml(motivation || '(no motivation)')}</td>
         </tr>`;
     }).join('');
 }
@@ -84,10 +86,14 @@ async function updateCognition() {
     const c = await fetchJSON(`/api/run/${RUN_ID}/cognition`);
     if (!c || !c.items || c.items.length === 0) return;
     const el = document.getElementById('cognition-content');
-    el.innerHTML = `<p class="muted">${c.count} cognition items loaded.</p>
-        <details><summary>Show content</summary>
-        <pre>${escapeHtml(JSON.stringify(c.items[0], null, 2))}</pre>
-        </details>`;
+    el.innerHTML = `<p class="muted">${c.count} cognition items loaded.</p>` +
+        c.items.map((item, i) => {
+            const title = item.metadata?.title || `item ${i}`;
+            const content = item.content || '';
+            return `<details><summary>${escapeHtml(title)} (chunk ${i})</summary>
+                <pre>${escapeHtml(content)}</pre>
+                </details>`;
+        }).join('');
 }
 
 document.getElementById('stop-btn').addEventListener('click', async () => {
