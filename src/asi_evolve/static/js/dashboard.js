@@ -86,7 +86,8 @@ async function updateCognition() {
     const c = await fetchJSON(`/api/run/${RUN_ID}/cognition`);
     if (!c || !c.items || c.items.length === 0) return;
     const el = document.getElementById('cognition-content');
-    el.innerHTML = `<p class="muted">${c.count} cognition items loaded.</p>` +
+    el.innerHTML = `<p class="muted">${c.count} cognition items loaded
+        <span class="hint">(from your --cognition file; evolve does not auto-add)</span>.</p>` +
         c.items.map((item, i) => {
             const title = item.metadata?.title || `item ${i}`;
             const content = item.content || '';
