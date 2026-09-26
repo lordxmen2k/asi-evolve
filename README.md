@@ -51,7 +51,7 @@ source .venv/bin/activate                # Git Bash / Linux / macOS
 # Install asi-evolve (pulls ~5 deps: openai, httpx, faiss-cpu, sentence-transformers, flask)
 pip install --upgrade asi-evolve
 
-# Verify — this prints "asi-evolve 0.1.4" and exits 0
+# Verify — this prints "asi-evolve 0.1.20" and exits 0
 asi-run --version
 ```
 
@@ -376,7 +376,7 @@ pip install --upgrade asi-evolve
 
 # Verify
 asi-run --version
-# asi-evolve 0.1.4
+# asi-evolve 0.1.20
 ```
 
 Requires Python 3.10+.
@@ -1340,6 +1340,40 @@ asi-run --serve --port 5000 \
 ```
 
 ---
+# Auto-install for eval-time dependencies (v0.1.20+)
+
+By default, the evaluator does NOT auto-install missing modules — if a
+candidate imports `pandas` and pandas isn't in the eval environment,
+that round scores 0.0 with a `ModuleNotFoundError`. This is intentional
+for security: LLM-generated code should not silently `pip install`
+arbitrary packages mid-run.
+
+If you want to opt in, set the environment variable before invoking
+`asi-run`:
+
+```bash
+export ASI_EVAL_AUTO_INSTALL=1
+asi-run ...   # candidates can now import pandas, numpy, sklearn, torch, etc.
+```
+
+Two safety mechanisms are always in place regardless of the flag:
+
+1. **Forbidden-import AST scan**: candidate code that imports `subprocess`,
+   `os`, `urllib`, `requests`, `socket`, `importlib`, `__import__`, `shutil`,
+   `pathlib`, `tempfile`, etc. is **refused before exec()** with a clear
+   error message. Sentiment-data generators don't need any of these.
+2. **Whitelist for auto-install**: even with the flag on, only these are
+   allowed to be pip-installed: `pandas`, `numpy`, `scipy`, `scikit-learn`,
+   `sklearn`, `torch`, `torchvision`, `transformers`, `datasets`, `nltk`,
+   `spacy`, `textblob`, `gensim`, `tqdm`, `rich`, `tabulate`, `matplotlib`,
+   `seaborn`, `plotly`. Anything else returns "not in whitelist" and the
+   round scores 0.0.
+
+The install has a 120s timeout per missing module, retries once on
+`ModuleNotFoundError`, and logs progress to stderr so you see it in
+`evolve.log`.
+
+
 # FAQ
 
 **Why is `asi_evolve._vendor.ASI_Evolve` private (`_vendor`)?**
@@ -1435,7 +1469,7 @@ pip install --upgrade asi-evolve
 
 # Now `asi-run` works:
 asi-run --version
-# asi-evolve 0.1.4
+# asi-evolve 0.1.20
 ```
 
 Deactivate with `deactivate` when you're done.
@@ -1448,12 +1482,17 @@ Deactivate with `deactivate` when you're done.
 
 Both licenses ship in the wheel. Default install respects both.
 
-# Changelog (v0.1.10 → v0.1.15)
+# Changelog (v0.1.10 → v0.1.20)
 
-A summary of the dashboard / cognition fixes that landed after v0.1.9. Run `--version` to confirm your wheel:
+A summary of the fixes that landed after v0.1.9. Run `--version` to confirm your wheel:
 
 | Version | What changed |
 |---|---|
+| **v0.1.20** | **Researcher truncation-safety patch**: catches when the LLM output exceeds `max_code_length` (10000) and gets silently truncated mid-function by the upstream researcher — the eval would see unparseable Python and score 0.0 with no clue why. Now we mark such rounds as `[TRUNCATED]` (or `[NO_GENERATE]` if the diff-mode edit targeted the wrong function) with a clear motivation explaining what happened. **Dashboard History motivation column 120→320 chars** so users can actually read the analyzer feedback per round. **`@dataclass` on `StopReason`** (latent bug: was a plain class with type-annotated attributes, broke `StopReason(reason=..., detail=...)` usage in v0.1.13+). Module-level helpers (`_patched_researcher_run`, `_install_researcher_truncation_safety`) make the patch testable. 4 new tests in `tests/test_truncation_safety.py`. |
+| **v0.1.19** | **Round-0 persistence fix** (the bug you may have noticed where History starts at round 1): round 0 (initial node) is now written to `run_stats.json` inside the main loop after the first `pipeline.run()` completes (vendored Pipeline creates the initial node inside `run()`, not in the constructor, so the pre-loop persist call in v0.1.18 saw an empty DB and silently no-op'd). |
+| **v0.1.18** | **Read code from disk first**: `/best` and `_persist_round_stats` changed to read `step_N/code` from disk (authoritative — reflects what the eval actually ran) instead of `nodes.json[id].code` which the upstream's diff-mode Researcher fallback can leave as the unmodified baseline when SEARCH/REPLACE blocks fail. **Round-0 pre-loop persist** (had a bug, fixed in v0.1.19). |
+| **v0.1.17** | **`run_stats.json` persistence**: `_persist_round_stats(exp_dir, rounds_done)` called after each successful round; `_mark_run_complete(exp_dir, stop_kind)` called once when run finishes. `/status`, `/best`, `/history` endpoints prefer persisted stats when present. `--serve-only` flag added so users can reconnect to a completed run's dashboard without re-executing the loop. |
+| **v0.1.16** | **`/best` picks highest-scoring node** from `nodes.json` (canonical source of truth) instead of latest step dir by mtime. Reads the candidate code from the matching `step_N/code` file. Returns placeholder `(no candidate yet)` when nothing has been evaluated. |
 | **v0.1.15** | Best Candidate panel now shows motivation (was reading `step_dir.name` against node name; fixed by parsing node id from `step_N` and looking up `nodes.json[id]`). |
 | **v0.1.14** | `--cognition-auto-add` rewritten: writes directly to `cognition.json` instead of re-instantiating `Cognition()` (which was triggering FAISS rebuild + 3x "Loading weights" per round). 4 regression tests added. |
 | **v0.1.13** | Fixed `AttributeError: 'Runner' object has no attribute '_latest_node_summary'` (helper was module-level, called as `self.X`). Fixed `AttributeError: 'StopReason' object has no attribute 'kind'` (real attribute is `.reason`). |
