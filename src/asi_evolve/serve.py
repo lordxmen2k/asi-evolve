@@ -57,19 +57,47 @@ def create_app(runner, run_dir: Path) -> Flask:
 
     @app.route("/api/run/<run_id>/best")
     def best(run_id):
-        # Pull the best candidate from disk (more reliable than the in-memory
-        # pipeline reference, which the runner doesn't keep around).
+        # Pull the best candidate from disk. Framework writes
+        #   steps/best/<step_dir>/code         — the candidate code
+        #   steps/best/<step_dir>/results.json — eval result
+        # We read both; if results.json is missing (eval crashed), we
+        # fall back to nodes.json for the score + motivation.
         best_dir = Path(app.config["run_dir"]) / "experiments" / run_id / "steps" / "best"
         candidates = []
+        # Build fallback map from database
+        score_fallback: dict[str, dict] = {}
+        db_path = Path(app.config["run_dir"]) / "experiments" / run_id / "database_data" / "nodes.json"
+        if db_path.exists():
+            try:
+                db = json.loads(db_path.read_text())
+                for n in db.get("nodes", {}).values():
+                    name = n.get("name", "")
+                    if name:
+                        score_fallback[name] = n
+            except Exception:
+                pass
+
         if best_dir.exists():
             for step_dir in sorted(best_dir.iterdir(), reverse=True):
                 code_path = step_dir / "code"
-                meta_path = step_dir / "metadata.json"
                 if not code_path.exists():
                     continue
                 try:
                     code = code_path.read_text()
-                    meta = json.loads(meta_path.read_text()) if meta_path.exists() else {}
+                    meta = {}
+                    results_path = step_dir / "results.json"
+                    if results_path.exists():
+                        try:
+                            meta = json.loads(results_path.read_text())
+                        except Exception:
+                            pass
+                    # Fallback to db
+                    if not meta and step_dir.name in score_fallback:
+                        n = score_fallback[step_dir.name]
+                        meta = {
+                            "score": (n.get("results") or {}).get("score", 0.0),
+                            "motivation": n.get("motivation", ""),
+                        }
                     candidates.append({
                         "name": step_dir.name,
                         "code": code,
@@ -84,11 +112,30 @@ def create_app(runner, run_dir: Path) -> Flask:
     @app.route("/api/run/<run_id>/history")
     def history(run_id):
         # Upstream writes step dirs at steps/step_0_initial/, steps/step_1/, etc.
-        # Each contains code, results.json, eval.log. We pull score + name from
-        # results.json (which is the eval-script's output) and short-prefix the
-        # step_dir name to extract the round number.
+        # Each contains code, results.json (only on successful eval), eval.log.
+        # We pull score + name from results.json AND fall back to the
+        # database's nodes.json so even failed evals (which skip writing
+        # results.json) still show up in the UI with their score=0.0 entry.
         steps_dir = Path(app.config["run_dir"]) / "experiments" / run_id / "steps"
         history = []
+
+        # Build a fallback score lookup from the database
+        score_fallback: dict[int, float] = {}
+        db_path = Path(app.config["run_dir"]) / "experiments" / run_id / "database_data" / "nodes.json"
+        if db_path.exists():
+            try:
+                db = json.loads(db_path.read_text())
+                for nid_str, n in db.get("nodes", {}).items():
+                    try:
+                        nid = int(nid_str)
+                    except (ValueError, TypeError):
+                        continue
+                    results = n.get("results") or {}
+                    if "score" in results:
+                        score_fallback[nid] = results["score"]
+            except Exception:
+                pass
+
         if not steps_dir.exists():
             return jsonify({"history": []})
 
@@ -116,13 +163,21 @@ def create_app(runner, run_dir: Path) -> Flask:
             # Build the row from whatever the runner wrote
             row: dict = {"round": step_num, "name": name, "metadata": {}}
             results_path = step_dir / "results.json"
+            score_found = False
             if results_path.exists():
                 try:
                     res = json.loads(results_path.read_text())
                     row["metadata"] = res
-                    row["score"] = res.get("score")
+                    if "score" in res:
+                        row["score"] = res["score"]
+                        score_found = True
                 except Exception:
                     pass
+
+            # Fallback: pull score from nodes.json when results.json
+            # wasn't written (eval crashed or returned success=False).
+            if not score_found and step_num is not None and step_num in score_fallback:
+                row["score"] = score_fallback[step_num]
 
             # Skip the steps/best mirror — only show real rounds
             if name.startswith("step_") and step_num is not None:
@@ -132,12 +187,18 @@ def create_app(runner, run_dir: Path) -> Flask:
 
     @app.route("/api/run/<run_id>/cognition")
     def cognition(run_id):
+        # Cognition store layout: cog_dir/cognition.json (single file, all
+        # items in `items` dict) + cog_dir/faiss/{faiss.index,faiss_meta.pkl}.
+        # Upstream used per-item `cognition_<uuid>.json` files but our wrapper
+        # uses the canonical single-file layout that Cognition._save() writes.
         cog_dir = Path(app.config["run_dir"]) / "experiments" / run_id / "cognition_data"
         items = []
         if cog_dir.exists():
-            for f in sorted(cog_dir.glob("cognition_*.json")):
+            data_file = cog_dir / "cognition.json"
+            if data_file.exists():
                 try:
-                    items.append(json.loads(f.read_text()))
+                    data = json.loads(data_file.read_text())
+                    items = list(data.get("items", {}).values())
                 except Exception:
                     pass
         return jsonify({"items": items, "count": len(items)})
