@@ -66,23 +66,20 @@ def create_app(runner, run_dir: Path) -> Flask:
 
     @app.route("/api/run/<run_id>/best")
     def best(run_id):
-        # Pull the best candidate from disk. Framework writes
-        #   steps/best/<step_dir>/code         — the candidate code
-        #   steps/best/<step_dir>/results.json — eval result
-        # We read both; if results.json is missing (eval crashed), we
-        # fall back to nodes.json for the score + motivation.
-        #
-        # v0.1.15 patch: results.json carries score ONLY, not motivation.
-        # Motivation lives in database_data/nodes.json keyed by node id.
-        # The step dir name is "step_N" where N matches node id (the
-        # n-th node added). So parse "step_1" → id=1 and pull motivation
-        # from db[1]. This works regardless of results.json presence.
-        best_dir = Path(app.config["run_dir"]) / "experiments" / run_id / "steps" / "best"
-        candidates = []
-        # Build a per-node-id lookup of {score, motivation, name} from
-        # the canonical DB. Source of truth for non-eval fields.
-        db_lookup: dict[int, dict] = {}
-        db_path = Path(app.config["run_dir"]) / "experiments" / run_id / "database_data" / "nodes.json"
+        """Return the current best candidate.
+
+        Strategy (v0.1.16): trust nodes.json (canonical source of truth) for
+        name, motivation, and score. Read the candidate code from the matching
+        steps/step_N/code file. Sort candidates by mtime (not lex order, so
+        step_10 doesn't beat step_2). Show the highest-scoring non-empty entry.
+
+        Falls back to the latest step dir's code if `steps/best/` is missing.
+        """
+        exp_dir = Path(app.config["run_dir"]) / "experiments" / run_id
+
+        # 1. Load canonical DB
+        db_lookup: dict = {}
+        db_path = exp_dir / "database_data" / "nodes.json"
         if db_path.exists():
             try:
                 db = json.loads(db_path.read_text())
@@ -95,65 +92,68 @@ def create_app(runner, run_dir: Path) -> Flask:
                         "score": (n.get("results") or {}).get("score"),
                         "motivation": n.get("motivation") or "",
                         "name": n.get("name") or "",
+                        "code": n.get("code") or "",
+                        "id": nid,
                     }
             except Exception:
                 pass
 
-        # Helper: parse "step_0_initial" or "step_1" → integer node id
-        def _step_to_id(name: str) -> int | None:
-            if not name.startswith("step_"):
-                return None
-            digits = ""
-            for ch in name[len("step_"):]:
-                if ch.isdigit():
-                    digits += ch
-                else:
-                    break
-            return int(digits) if digits else None
+        # 2. Find the candidate with the highest non-null score
+        best_node = None
+        if db_lookup:
+            scored = [n for n in db_lookup.values() if n["score"] is not None]
+            if scored:
+                best_node = max(scored, key=lambda n: n["score"])
 
-        if best_dir.exists():
-            for step_dir in sorted(best_dir.iterdir(), reverse=True):
-                code_path = step_dir / "code"
-                if not code_path.exists():
-                    continue
+        # 3. Read the code from disk for the best node. Try step_N/code first,
+        # fall back to the DB-stored code, fall back to the latest step's code.
+        code_text = ""
+        if best_node is not None:
+            step_dir = exp_dir / "steps" / f"step_{best_node['id']}"
+            if (step_dir / "code").exists():
                 try:
-                    code = code_path.read_text()
-                    score: float | None = None
-                    motivation = ""
-                    display_name = step_dir.name
-
-                    # Priority 1: results.json (has the eval's reported score)
-                    results_path = step_dir / "results.json"
-                    if results_path.exists():
-                        try:
-                            res = json.loads(results_path.read_text())
-                            if "score" in res:
-                                score = res["score"]
-                        except Exception:
-                            pass
-
-                    # Priority 2: db lookup by node id (has motivation +
-                    # canonical score, works even when results.json is
-                    # missing because the eval crashed)
-                    node_id = _step_to_id(step_dir.name)
-                    if node_id is not None and node_id in db_lookup:
-                        fb = db_lookup[node_id]
-                        if score is None:
-                            score = fb["score"]
-                        motivation = fb["motivation"] or motivation
-                        if fb["name"]:
-                            display_name = fb["name"]
-
-                    candidates.append({
-                        "name": display_name,
-                        "code": code,
-                        "score": score,
-                        "motivation": (motivation or "")[:400],
-                    })
-                    break  # just the latest-best for now
+                    code_text = (step_dir / "code").read_text(encoding="utf-8")
                 except Exception:
                     pass
-        return jsonify({"candidates": candidates})
+            if not code_text and best_node.get("code"):
+                code_text = best_node["code"]
+            if not code_text:
+                # Last resort: latest step dir by mtime
+                steps_dir = exp_dir / "steps"
+                if steps_dir.exists():
+                    candidates = [p for p in steps_dir.iterdir() if p.is_dir()]
+                    if candidates:
+                        latest = max(candidates, key=lambda p: p.stat().st_mtime)
+                        if (latest / "code").exists():
+                            try:
+                                code_text = (latest / "code").read_text(encoding="utf-8")
+                            except Exception:
+                                pass
+
+        # 4. Build the candidate payload
+        if best_node is not None:
+            cand = {
+                "name": best_node["name"],
+                "code": code_text,
+                "score": best_node["score"],
+                "motivation": (best_node["motivation"] or "")[:400],
+            }
+        elif code_text:
+            cand = {
+                "name": "(initializing)",
+                "code": code_text,
+                "score": None,
+                "motivation": "",
+            }
+        else:
+            cand = {
+                "name": "(no candidate yet)",
+                "code": "",
+                "score": None,
+                "motivation": "",
+            }
+
+        return jsonify({"candidates": [cand]})
 
     @app.route("/api/run/<run_id>/history")
     def history(run_id):

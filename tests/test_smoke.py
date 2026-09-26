@@ -12,7 +12,7 @@ from pathlib import Path
 def test_package_imports():
     """asi_evolve must import cleanly."""
     import asi_evolve
-    assert asi_evolve.__version__ == "0.1.15"
+    assert asi_evolve.__version__ == "0.1.16"
 
     # Vendored upstream is reachable
     from asi_evolve import Pipeline

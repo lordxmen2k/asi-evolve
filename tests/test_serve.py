@@ -64,7 +64,11 @@ class TestDashboardRoutes:
         assert r.status_code == 200
         body = r.get_json()
         assert "candidates" in body
-        assert body["candidates"] == []
+        # v0.1.16: returns a single placeholder candidate rather than an empty
+        # list, so the dashboard always has something to render.
+        assert isinstance(body["candidates"], list)
+        assert len(body["candidates"]) == 1
+        assert body["candidates"][0]["score"] is None
 
     def test_history_returns_json(self, client):
         r = client.get("/api/run/dashboard-test/history")
@@ -219,3 +223,43 @@ def test_best_endpoint_reads_motivation_from_nodes_by_id(tmp_path):
     assert cand["score"] == 1.0
     assert "built-in max()" in cand["motivation"], f"Expected motivation text, got {cand['motivation']!r}"
     assert cand["name"] == "handle_empty_and_use_builtin_max"
+
+
+def test_best_endpoint_picks_highest_scoring_node(tmp_path):
+    """v0.1.16: /best returns the highest-scoring node from nodes.json
+    (canonical source of truth) with code read from the matching step_N."""
+    import json, time
+    from pathlib import Path
+    from asi_evolve.serve import create_app
+    from asi_evolve.runner import RunOptions
+
+    exp_dir = tmp_path / "experiments" / "test"
+    (exp_dir / "steps" / "step_0_initial").mkdir(parents=True)
+    (exp_dir / "steps" / "step_0_initial" / "code").write_text("# baseline")
+    (exp_dir / "steps" / "step_0_initial" / "results.json").write_text(json.dumps({"score": 0.5}))
+    (exp_dir / "steps" / "step_1").mkdir(parents=True)
+    (exp_dir / "steps" / "step_1" / "code").write_text("# EVOLVED")
+    (exp_dir / "steps" / "step_1" / "results.json").write_text(json.dumps({"score": 0.68}))
+    (exp_dir / "database_data").mkdir(parents=True)
+    (exp_dir / "database_data" / "nodes.json").write_text(json.dumps({
+        "nodes": {
+            "0": {"name": "initial", "motivation": "baseline", "code": "# b", "results": {"score": 0.5}},
+            "1": {"name": "best_node", "motivation": "won!", "code": "# EVOLVED", "results": {"score": 0.68}},
+        }
+    }))
+
+    runner = type("StubRunner", (), {
+        "opts": RunOptions(name="test", problem=Path("."), initial_program=Path("."), evaluator=Path(".")),
+        "_stop_requested": False, "_stop_reason": None,
+        "_last_score": 0.68, "_last_best_score": 0.68, "_start_time": time.time() - 60,
+        "request_stop": lambda self: None,
+    })()
+    app = create_app(runner, tmp_path)
+    client = app.test_client()
+    resp = client.get("/api/run/test/best")
+    assert resp.status_code == 200
+    cand = resp.get_json()["candidates"][0]
+    assert cand["score"] == 0.68, f"Expected 0.68, got {cand['score']}"
+    assert cand["name"] == "best_node", f"Expected best_node, got {cand['name']!r}"
+    assert "won!" in cand["motivation"]
+    assert "EVOLVED" in cand["code"]
