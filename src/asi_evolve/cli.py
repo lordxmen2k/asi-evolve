@@ -16,7 +16,9 @@ from pathlib import Path
 import asi_evolve
 
 
-def main() -> int:
+def _build_parser() -> argparse.ArgumentParser:
+    """Build the asi-run argument parser. Factored out so tests can
+    exercise flag parsing without invoking main() end-to-end."""
     parser = argparse.ArgumentParser(
         prog="asi-run",
         description=(
@@ -33,10 +35,8 @@ Examples:
   asi-run --serve --port 5000 --problem ./problem.md \\
           --initial ./baseline.py --evaluator ./eval.py
 
-  asi-run --provider minimax --model MiniMax-M3 \\
-          --problem ./problem.md --initial ./baseline.py \\
-          --evaluator ./eval.py --thinking-effort-high
-        """,
+Watch the dashboard at http://127.0.0.1:5000 once the run starts.
+""",
     )
 
     # --- Version (works without required args) ---
@@ -71,6 +71,16 @@ Examples:
         "--cognition", "-c",
         type=Path, default=None,
         help="Optional: a paper.md, paper.pdf (auto-converted), or init_cognition.py.",
+    )
+    parser.add_argument(
+        "--cognition-auto-add",
+        action="store_true",
+        help=(
+            "Auto-seed each round's Analyzer summary into the cognition store "
+            "for future FAISS retrieval. Most useful with --serve so the "
+            "dashboard's cognition panel grows in real time. Off by default "
+            "because headless runs accumulate cruft otherwise."
+        ),
     )
 
     # --- Output ---
@@ -226,6 +236,11 @@ Examples:
         help="Host for --serve. Default 127.0.0.1.",
     )
 
+    return parser
+
+
+def main() -> int:
+    parser = _build_parser()
     args = parser.parse_args()
 
     # Resolve API key from env if not passed
@@ -351,6 +366,7 @@ Examples:
         evaluator=args.evaluator,
         eval_script=args.eval_script,
         cognition=args.cognition,
+        cognition_auto_add=args.cognition_auto_add,
         provider=args.provider,
         base_url=args.base_url,
         api_key=args.api_key,

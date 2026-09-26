@@ -613,6 +613,12 @@ class RunOptions:
     evaluator: Path
     eval_script: Optional[Path] = None
     cognition: Optional[Path] = None
+    # v0.1.11: when True, the Analyzer's natural-language summary of
+    # each new node is auto-seeded into the cognition store for future
+    # rounds to retrieve via FAISS. Useful with --serve because the
+    # dashboard's cognition panel grows in real time as the run
+    # progresses, demonstrating the loop's self-improvement.
+    cognition_auto_add: bool = False
 
     # Provider config
     provider: str = "minimax"
@@ -1044,6 +1050,55 @@ class Runner:
             if step_after > step_before:
                 rounds_done += 1
 
+                # Auto-add: when enabled, take the analyzer's insight on the
+                # new node and seed it into the cognition store for future
+                # rounds. The Researcher in subsequent rounds will then see
+                # it via FAISS retrieval just like the user-supplied items.
+                #
+                # Source of truth: the latest node's analyzer-written
+                # `analysis` field (natural-language summary), with
+                # `motivation` as fallback. We don't auto-add the code itself
+                # — that's already in the database; cognition is for
+                # human-readable insights.
+                if self.opts.cognition_auto_add:
+                    try:
+                        latest = self._latest_node_summary(pipeline)
+                        if latest:
+                            from asi_evolve._vendor.ASI_Evolve.cognition.cognition import (
+                                Cognition,
+                            )
+                            from asi_evolve._vendor.ASI_Evolve.utils.structures import (
+                                CognitionItem,
+                            )
+                            cog = Cognition(storage_dir=exp_dir / "cognition_data")
+                            cog.add(CognitionItem(
+                                content=latest["content"],
+                                source=f"auto/Analyzer",
+                                metadata={
+                                    "chunk_index": cog.size(),
+                                    "title": f"Round {rounds_done} insight",
+                                    "node_name": latest.get("name", ""),
+                                    "score": latest.get("score"),
+                                },
+                            ))
+                            cog._save()
+                            print(
+                                f"[asi-evolve] cognition: auto-added round {rounds_done} "
+                                f"insight ({latest.get('name', 'node')}@{latest.get('score')})",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                    except Exception as cog_exc:
+                        # Auto-add is best-effort. A failure here must NOT
+                        # break the run loop — that's the user's whole point
+                        # in enabling it (incremental benefit, not a contract).
+                        print(
+                            f"[asi-evolve] WARN: cognition auto-add failed: "
+                            f"{type(cog_exc).__name__}: {cog_exc}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+
             # Check the connection-failure circuit breaker FIRST — it can
             # fire mid-run via the LLMClient's failure handler.
             if (
@@ -1166,6 +1221,45 @@ def _node_eval_failed(pipeline) -> bool:
         return bool(temp.get("error"))
     except Exception:
         return False
+
+
+def _latest_node_summary(pipeline) -> dict | None:
+    """Pull a short, human-readable summary of the latest node.
+
+    Used by the auto-add cognition hook to decide what insight (if any)
+    to seed into the FAISS-backed store between rounds.
+
+    Returns a dict with `content`, `name`, `score`, or None if the
+    pipeline has no completed node yet (e.g. on round 0). Skips nodes
+    whose eval crashed — those have no useful insight, just a
+    traceback — to keep the cognition store signal-rich.
+    """
+    try:
+        db = getattr(pipeline, "database", None)
+        if db is None:
+            return None
+        all_nodes = db.get_all() if hasattr(db, "get_all") else list(db)
+        if not all_nodes:
+            return None
+        latest = max(all_nodes, key=lambda n: getattr(n, "id", 0) or 0)
+        analysis = (getattr(latest, "analysis", "") or "").strip()
+        motivation = (getattr(latest, "motivation", "") or "").strip()
+        results = getattr(latest, "results", {}) or {}
+        score = results.get("score") if isinstance(results, dict) else None
+        # Don't pollute the store with crash tracebacks
+        temp = results.get("temp", {}) if isinstance(results, dict) else {}
+        if temp.get("error"):
+            return None
+        content = analysis or motivation
+        if not content:
+            return None
+        return {
+            "content": content,
+            "name": getattr(latest, "name", "") or "",
+            "score": score,
+        }
+    except Exception:
+        return None
 
 
 def _print_duplicate_warning(pipeline, current_round: int) -> None:

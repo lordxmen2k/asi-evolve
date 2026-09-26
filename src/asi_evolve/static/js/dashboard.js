@@ -86,12 +86,20 @@ async function updateCognition() {
     const c = await fetchJSON(`/api/run/${RUN_ID}/cognition`);
     if (!c || !c.items || c.items.length === 0) return;
     const el = document.getElementById('cognition-content');
+    // Distinguish user-seeded items from auto-added Analyzer insights
+    // via the per-item `source` field written by Cognition.add().
+    const userCount = c.items.filter(i => i.source !== 'auto/Analyzer').length;
+    const autoCount = c.items.length - userCount;
+    const hint = autoCount > 0
+        ? `(${userCount} from your --cognition file, ${autoCount} auto-added by Analyzer)`
+        : `(from your --cognition file; pass --cognition-auto-add to grow this list)`;
     el.innerHTML = `<p class="muted">${c.count} cognition items loaded
-        <span class="hint">(from your --cognition file; evolve does not auto-add)</span>.</p>` +
+        <span class="hint">${hint}</span>.</p>` +
         c.items.map((item, i) => {
             const title = item.metadata?.title || `item ${i}`;
             const content = item.content || '';
-            return `<details><summary>${escapeHtml(title)} (chunk ${i})</summary>
+            const tag = item.source === 'auto/Analyzer' ? ' 🤖' : '';
+            return `<details><summary>${escapeHtml(title)} (chunk ${i})${escapeHtml(tag)}</summary>
                 <pre>${escapeHtml(content)}</pre>
                 </details>`;
         }).join('');
