@@ -146,8 +146,12 @@ def create_app(runner, run_dir: Path) -> Flask:
             if scored:
                 best_node = max(scored, key=lambda n: n["score"])
 
-        # 3. Read the code from disk for the best node. Try step_N/code first,
-        # fall back to the DB-stored code, fall back to the latest step's code.
+        # 3. Read the code for the best node. v0.1.18: prefer the disk file
+        # (step_N/code) because that's what the Engineer actually ran the eval
+        # against. Upstream's nodes.json[id].code sometimes stores the
+        # unmodified baseline (when the diff-mode Researcher fallback returns
+        # the base_code), but step_N/code on disk always reflects what was
+        # actually evaluated.
         code_text = ""
         if best_node is not None:
             step_dir = exp_dir / "steps" / f"step_{best_node['id']}"
@@ -156,6 +160,7 @@ def create_app(runner, run_dir: Path) -> Flask:
                     code_text = (step_dir / "code").read_text(encoding="utf-8")
                 except Exception:
                     pass
+            # Fallback: DB-stored code if disk is missing
             if not code_text and best_node.get("code"):
                 code_text = best_node["code"]
             if not code_text:

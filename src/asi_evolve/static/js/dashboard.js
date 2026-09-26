@@ -45,6 +45,13 @@ async function updateStatus() {
     document.getElementById('best-score').textContent = fmtScore(s.best_score);
     document.getElementById('last-score').textContent = fmtScore(s.last_score);
     document.getElementById('elapsed').textContent = fmtElapsed(s.elapsed_seconds);
+    // Tag the status card with the current round state so the polling-stop
+    // logic can read it without re-fetching.
+    const card = document.querySelector('.card.status') || document.querySelector('.status');
+    if (card) card.dataset.round = s.round || '';
+    if (s.stop_reason) {
+        card.dataset.stopReason = s.stop_reason;
+    }
 
     if (s.stop_requested) {
         const btn = document.getElementById('stop-btn');
@@ -111,9 +118,28 @@ document.getElementById('stop-btn').addEventListener('click', async () => {
 });
 
 // Initial fetch + polling loop
+let pollTimer = null;
+let pollingActive = true;
+
 async function tick() {
     await Promise.all([updateStatus(), updateBest(), updateHistory(), updateCognition()]);
+    // After this tick, check the current round state. If the run is complete
+    // (status.round === 'complete'), stop polling — there's nothing new to
+    // show and constant re-renders make it harder to inspect the final state.
+    const status = document.querySelector('#status-card')?.dataset?.round;
+    if (status === 'complete' && pollingActive) {
+        pollingActive = false;
+        if (pollTimer !== null) {
+            clearInterval(pollTimer);
+            pollTimer = null;
+            console.log('[asi-evolve] polling stopped — run complete');
+        }
+    }
 }
 
 tick();
-setInterval(tick, POLL_INTERVAL_MS);
+pollTimer = setInterval(tick, POLL_INTERVAL_MS);
+
+// Re-arm polling if the user clicks Stop (in case the run keeps going after a
+// soft-stop, or the user wants to monitor a fresh restart). For now this is
+// disabled — once stopped, the dashboard freezes. Use 'Reload' to refresh.

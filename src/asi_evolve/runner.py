@@ -791,7 +791,11 @@ class Runner:
             timestamp = getattr(latest, "created_at", None) or _time.strftime("%Y-%m-%dT%H:%M:%S")
             latest_id = getattr(latest, "id", rounds_done)
 
-            # Read the step dir code for this round (matches node_id)
+            # v0.1.18: Prefer step_N/code from disk (the actual code the
+            # Engineer evaluated). Upstream's nodes.json[id].code sometimes
+            # stores the unmodified baseline (when the diff-mode Researcher's
+            # fallback returns base_code on diff-apply failure), but the
+            # disk file always reflects what was actually evaluated.
             step_dir = exp_dir / "steps" / f"step_{latest_id}"
             code_path = step_dir / "code"
             code = ""
@@ -800,6 +804,9 @@ class Runner:
                     code = code_path.read_text(encoding="utf-8")
                 except Exception:
                     pass
+            # Fallback: node-object code (rare)
+            if not code:
+                code = getattr(latest, "code", "") or ""
             results_path = step_dir / "results.json"
             step_meta = {}
             if results_path.exists():
@@ -1175,6 +1182,22 @@ class Runner:
         # between rounds (and react to soft-stops / circuit-breaker).
         # Upstream's Pipeline.run() takes max_steps — we pass 1 and loop.
         rounds_done = 0
+
+        # v0.1.18: ensure round 0 (initial node) is persisted to run_stats.json.
+        # The vendored Pipeline creates the initial node internally BEFORE
+        # this loop starts, so we never see it as a "step after step before"
+        # event. Capture it once here, before the loop, so the History table
+        # starts at round 0 (not round 1).
+        try:
+            self._persist_round_stats(exp_dir, rounds_done=0)
+        except Exception as persist_exc:
+            print(
+                f"[asi-evolve] WARN: initial-node stats persistence failed: "
+                f"{type(persist_exc).__name__}: {persist_exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+
         while rounds_done < self.opts.max_rounds:
             if self._stop_requested:
                 sr = StopReason("user_request", "user requested stop (SIGINT)")

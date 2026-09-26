@@ -148,3 +148,98 @@ def test_serve_only_does_not_run_loop(tmp_path):
     args2 = parser.parse_args(["--name", "x", "--problem", "p.md",
                                "--initial", "i.py", "--evaluator", "e.py"])
     assert args2.serve_only is False
+
+
+def test_round_zero_persisted_to_history(tmp_path):
+    """v0.1.18: round 0 (initial node) must appear in /history, not get
+    replaced by round 1's data."""
+    import json, time
+    from pathlib import Path
+    from asi_evolve.serve import create_app
+    from asi_evolve.runner import RunOptions
+
+    exp_dir = tmp_path / "experiments" / "test"
+    exp_dir.mkdir(parents=True)
+    # Simulate v0.1.18 behavior: rounds list contains round 0 too
+    (exp_dir / "run_stats.json").write_text(json.dumps({
+        "name": "test",
+        "rounds": [
+            {"round": 0, "score": 0.5, "node_name": "initial", "motivation": "base", "code": "# base", "is_best": False},
+            {"round": 1, "score": 0.68, "node_name": "improved", "motivation": "better", "code": "# v1", "is_best": True},
+        ],
+        "best": {"node_id": 1, "score": 0.68, "name": "improved", "motivation": "better", "code": "# v1"},
+        "complete": False,
+    }))
+
+    runner = type("StubRunner", (), {
+        "opts": RunOptions(name="test", problem=Path("."), initial_program=Path("."), evaluator=Path(".")),
+        "_stop_requested": False, "_stop_reason": None,
+        "_last_score": 0.68, "_last_best_score": 0.68, "_start_time": time.time() - 60,
+        "request_stop": lambda self: None,
+    })()
+    app = create_app(runner, tmp_path)
+    client = app.test_client()
+
+    resp = client.get("/api/run/test/history")
+    rows = resp.get_json()["history"]
+    assert len(rows) == 2, f"Expected 2 rows (round 0 and round 1), got {len(rows)}"
+    assert rows[0]["round"] == 0
+    assert rows[0]["name"] == "initial"
+    assert rows[1]["round"] == 1
+    assert rows[1]["name"] == "improved"
+
+
+def test_persisted_best_uses_disk_code_not_node_object_code(tmp_path):
+    """v0.1.18: persisted best block uses step_N/code from DISK, not the
+    node object. Upstream's nodes.json[id].code sometimes stores the
+    unmodified baseline (when diff-mode fallback returns base_code), but
+    step_N/code on disk reflects what the Engineer actually evaluated."""
+    import json, time
+    from pathlib import Path
+    from asi_evolve.serve import create_app
+    from asi_evolve.runner import RunOptions
+
+    exp_dir = tmp_path / "experiments" / "test"
+    exp_dir.mkdir(parents=True)
+
+    # nodes.json has the WRONG (baseline) code — the upstream fallback bug
+    (exp_dir / "database_data").mkdir(parents=True)
+    (exp_dir / "database_data" / "nodes.json").write_text(json.dumps({
+        "nodes": {
+            "1": {
+                "name": "evolved_node",
+                "motivation": "Better lexicons",
+                "code": "# BASELINE (stored in nodes.json, upstream bug)",
+                "results": {"score": 0.7},
+            },
+        }
+    }))
+
+    # step_1/code on disk has the ACTUAL evolved code (what was evaluated)
+    (exp_dir / "steps" / "step_1").mkdir(parents=True)
+    (exp_dir / "steps" / "step_1" / "code").write_text("# EVOLVED (real evaluated code)")
+
+    (exp_dir / "run_stats.json").write_text(json.dumps({
+        "name": "test",
+        "rounds": [{"round": 1, "score": 0.7, "node_name": "evolved_node",
+                    "motivation": "Better lexicons", "code": "# EVOLVED (real evaluated code)"}],
+        "best": {"node_id": 1, "score": 0.7, "name": "evolved_node",
+                 "motivation": "Better lexicons",
+                 "code": "# EVOLVED (real evaluated code)"},
+        "complete": False,
+    }))
+
+    runner = type("StubRunner", (), {
+        "opts": RunOptions(name="test", problem=Path("."), initial_program=Path("."), evaluator=Path(".")),
+        "_stop_requested": False, "_stop_reason": None,
+        "_last_score": 0.7, "_last_best_score": 0.7, "_start_time": time.time() - 60,
+        "request_stop": lambda self: None,
+    })()
+    app = create_app(runner, tmp_path)
+    client = app.test_client()
+
+    resp = client.get("/api/run/test/best")
+    cand = resp.get_json()["candidates"][0]
+    assert cand["code"] == "# EVOLVED (real evaluated code)", f"Got: {cand['code']!r}"
+    assert cand["name"] == "evolved_node"
+    assert cand["score"] == 0.7
